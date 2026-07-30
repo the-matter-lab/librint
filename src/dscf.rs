@@ -1,15 +1,22 @@
 #![allow(non_snake_case, non_upper_case_globals, non_camel_case_types)]
 
-use crate::cint1e::{cint1e_nuc_cart, cint1e_ovlp_cart};
+use crate::cint1e::{
+    cint1e_nuc_cart_cached, cint1e_ovlp_cart_cached, int1e_cache_size_max, Int1eOp,
+};
 use crate::cint_bas::CINTcgto_cart;
-use crate::intor1::cint1e_kin_cart;
+use crate::intor1::cint1e_kin_cart_cached;
 use std::autodiff::*;
 
 use crate::linalg::matmult;
 use crate::scf::{angl, integral1e, integral2e_fock, nmol};
 use crate::utils::{combine, split};
 
-#[autodiff_reverse(dovlp, Duplicated, Const, Const, Const, Const, Duplicated)]
+// `cache` is CINT1e_drv's scratch arena, passed in rather than malloc'd inside.
+// It is Duplicated, not Const: the drv puts its gctr accumulator at the front of
+// the arena, so the adjoint of `out` flows back to `env2` *through* the cache --
+// marking it Const would silently drop that path. Callers must zero the shadow
+// (`dcache`) before each reverse; the driver loops below do.
+#[autodiff_reverse(dovlp, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
 pub fn ovlp(
     out: &mut [f64],
     shls: &mut [i32],
@@ -17,10 +24,11 @@ pub fn ovlp(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
+    cache: &mut [f64],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
-    cint1e_ovlp_cart(
+    cint1e_ovlp_cart_cached(
         out,
         shls,
         atm,
@@ -29,10 +37,11 @@ pub fn ovlp(
         nbas as i32,
         &mut env,
         std::ptr::null_mut(),
+        cache,
     );
 }
 
-#[autodiff_reverse(dkin, Duplicated, Const, Const, Const, Const, Duplicated)]
+#[autodiff_reverse(dkin, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
 pub fn kin(
     out: &mut [f64],
     shls: &mut [i32],
@@ -40,10 +49,11 @@ pub fn kin(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
+    cache: &mut [f64],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
-    cint1e_kin_cart(
+    cint1e_kin_cart_cached(
         out,
         shls,
         atm,
@@ -52,10 +62,11 @@ pub fn kin(
         nbas as i32,
         &mut env,
         std::ptr::null_mut(),
+        cache,
     );
 }
 
-#[autodiff_reverse(dnuc, Duplicated, Const, Const, Const, Const, Duplicated)]
+#[autodiff_reverse(dnuc, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
 pub fn nuc(
     out: &mut [f64],
     shls: &mut [i32],
@@ -63,10 +74,11 @@ pub fn nuc(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
+    cache: &mut [f64],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
-    cint1e_nuc_cart(
+    cint1e_nuc_cart_cached(
         out,
         shls,
         atm,
@@ -75,6 +87,7 @@ pub fn nuc(
         nbas as i32,
         &mut env,
         std::ptr::null_mut(),
+        cache,
     );
 }
 
@@ -109,6 +122,19 @@ pub fn dS_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec
     let mut denv;
     let mut shls = vec![0; 4];
 
+    let mut envc: Vec<f64> = combine(&env1, &env2);
+    let (natm, _) = nmol(atm, bas);
+    let csize = int1e_cache_size_max(
+        Int1eOp::Ovlp,
+        atm,
+        natm as i32,
+        bas,
+        nbas as i32,
+        &mut envc,
+    );
+    let mut cache = vec![0.0; csize];
+    let mut dcache = vec![0.0; csize];
+
     let mut mu;
     let mut nu;
 
@@ -130,8 +156,10 @@ pub fn dS_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec
                     dbuf[c] = 1.0;
 
                     denv = vec![0.0; env2.len()];
+                    dcache.fill(0.0);
                     dovlp(
                         &mut buf, &mut dbuf, &mut shls, atm, bas, &mut env1, &mut env2, &mut denv,
+                        &mut cache, &mut dcache,
                     );
                     for l in 0..env2.len() {
                         dS[(nuj * nshells + mui) * env2.len() + l] = denv[l];
@@ -167,6 +195,21 @@ fn dSf(
     let mut denv;
     let mut shls = vec![0; 4];
 
+    // scratch arena for CINT1e_drv + its shadow, allocated once instead of
+    // malloc'd inside every reverse (see the comment on `ovlp`)
+    let mut env: Vec<f64> = combine(env1, env2);
+    let (natm, _) = nmol(atm, bas);
+    let csize = int1e_cache_size_max(
+        Int1eOp::Ovlp,
+        atm,
+        natm as i32,
+        bas,
+        nbas as i32,
+        &mut env,
+    );
+    let mut cache = vec![0.0; csize];
+    let mut dcache = vec![0.0; csize];
+
     let mut mu;
     let mut nu;
 
@@ -191,8 +234,10 @@ fn dSf(
                 }
             }
             denv = vec![0.0; env2.len()];
+            dcache.fill(0.0);
             dovlp(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv,
+                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
+                &mut dcache,
             );
             for l in 0..env2.len() {
                 dS[l] += denv[l];
@@ -222,6 +267,13 @@ fn dTf(
     let mut denv;
     let mut shls = vec![0; 4];
 
+    let mut env: Vec<f64> = combine(env1, env2);
+    let (natm, _) = nmol(atm, bas);
+    let csize =
+        int1e_cache_size_max(Int1eOp::Kin, atm, natm as i32, bas, nbas as i32, &mut env);
+    let mut cache = vec![0.0; csize];
+    let mut dcache = vec![0.0; csize];
+
     let mut mu;
     let mut nu;
 
@@ -248,8 +300,10 @@ fn dTf(
                 }
             }
             denv = vec![0.0; env2.len()];
+            dcache.fill(0.0);
             dkin(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv,
+                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
+                &mut dcache,
             );
             for l in 0..env2.len() {
                 dT[l] += denv[l];
@@ -279,6 +333,13 @@ fn dVf(
     let mut denv;
     let mut shls = vec![0; 4];
 
+    let mut env: Vec<f64> = combine(env1, env2);
+    let (natm, _) = nmol(atm, bas);
+    let csize =
+        int1e_cache_size_max(Int1eOp::Nuc, atm, natm as i32, bas, nbas as i32, &mut env);
+    let mut cache = vec![0.0; csize];
+    let mut dcache = vec![0.0; csize];
+
     let mut mu;
     let mut nu;
 
@@ -303,8 +364,10 @@ fn dVf(
                 }
             }
             denv = vec![0.0; env2.len()];
+            dcache.fill(0.0);
             dnuc(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv,
+                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
+                &mut dcache,
             );
             for l in 0..env2.len() {
                 dV[l] += denv[l];

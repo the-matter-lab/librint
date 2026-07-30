@@ -191,6 +191,35 @@ pub fn cint1e_kin_cart(
     }
 }
 
+// Cache-taking variant; see the comment on cint1e_ovlp_cart_cached for why the
+// null-cache default is expensive inside an Enzyme reverse.
+pub fn cint1e_kin_cart_cached(
+    out: &mut [f64],
+    shls: &mut [i32],
+    atm: &mut [i32],
+    natm: i32,
+    bas: &mut [i32],
+    nbas: i32,
+    env: &mut [f64],
+    opt: *mut CINTOpt,
+    cache: &mut [f64],
+) -> i32 {
+    unsafe {
+        int1e_kin_cart(
+            out.as_mut_ptr(),
+            std::ptr::null_mut::<i32>(),
+            shls.as_mut_ptr(),
+            atm.as_mut_ptr(),
+            natm,
+            bas.as_mut_ptr(),
+            nbas,
+            env.as_mut_ptr(),
+            opt,
+            cache.as_mut_ptr(),
+        )
+    }
+}
+
 pub fn cint1e_kin_sph(
     out: &mut [f64],
     shls: &mut [i32],
