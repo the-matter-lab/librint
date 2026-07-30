@@ -145,7 +145,9 @@ pub unsafe fn CINTg1e_index_xyz(idx: *mut i32, envs: *mut CINTEnvVars) {
         j;
     }
 }
-pub unsafe fn CINTg1e_ovlp(g: *mut f64, envs: *mut CINTEnvVars) -> i32 {
+// See the note on CINTg1e_nuc for why `g` is a slice.
+pub unsafe fn CINTg1e_ovlp(g: &mut [f64], envs: *mut CINTEnvVars) -> i32 {
+    let g: *mut f64 = g.as_mut_ptr();
     let gx: *mut f64 = g;
     let gy: *mut f64 = g.offset((*envs).g_size as isize);
     let gz: *mut f64 = g.offset(((*envs).g_size * 2_i32) as isize);
@@ -238,7 +240,14 @@ pub unsafe fn CINTnuc_mod(aij: f64, nuc_id: i32, atm: *mut i32, env: *mut f64) -
         1_f64
     }
 }
-pub unsafe fn CINTg1e_nuc(g: *mut f64, envs: *mut CINTEnvVars, nuc_id: i32) -> i32 {
+// `g` is taken as &mut [f64] rather than *mut f64 purely for the aliasing
+// information: rustc marks the slice's data pointer `noalias`, which tells LLVM
+// that stores into the g-buffer cannot clobber the reads of env/atm/envs made
+// through the pointers held in CINTEnvVars. The body still works through a raw
+// pointer derived from it -- a pointer based on a noalias parameter inherits the
+// guarantee, so no index arithmetic has to change.
+pub unsafe fn CINTg1e_nuc(g: &mut [f64], envs: *mut CINTEnvVars, nuc_id: i32) -> i32 {
+    let g: *mut f64 = g.as_mut_ptr();
     let nrys_roots: i32 = (*envs).nrys_roots;
     let atm: *mut i32 = (*envs).atm;
     let env: *mut f64 = (*envs).env;

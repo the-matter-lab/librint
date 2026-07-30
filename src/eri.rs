@@ -447,6 +447,10 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let nroots = q.nroots;
 
     assert!(q.dj * (q.nmax + 1) <= G);
+    // NOTE: hoisted out of the root loop deliberately. Declaring these inside
+    // the loop instead (so Enzyme could rematerialise them rather than tape a
+    // copy per (primitive, root) iteration) was measured 7 percent SLOWER on
+    // dRg -- the extra per-root zeroing costs more than the taping it saves.
     let mut gx = [0.0f64; G];
     let mut gy = [0.0f64; G];
     let mut gz = [0.0f64; G];

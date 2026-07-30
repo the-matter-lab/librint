@@ -364,16 +364,21 @@ unsafe fn make_g1e_gout(
     int1e_type: i32,
 ) {
     let mut ia: i32 = 0;
+    // g-buffer length, as allocated by CINT1e_loop. The CINTg1e_* kernels take
+    // it as a slice so their store-to-g does not have to be assumed to alias the
+    // env/atm reads; the borrow is created per call and dies at the call, so the
+    // raw `g` stays usable for the f_gout calls in between.
+    let leng = ((*envs).g_size * 3_i32 * ((1_i32 << (*envs).gbits) + 1_i32)) as usize;
     match int1e_type {
         0 => {
-            CINTg1e_ovlp(g, envs);
+            CINTg1e_ovlp(std::slice::from_raw_parts_mut(g, leng), envs);
             (*envs)
                 .f_gout
                 .expect("f_gout not set")
                 .call(gout, g, idx, envs, empty);
         }
         1 => {
-            CINTg1e_nuc(g, envs, -1_i32);
+            CINTg1e_nuc(std::slice::from_raw_parts_mut(g, leng), envs, -1_i32);
             (*envs)
                 .f_gout
                 .expect("f_gout not set")
@@ -382,7 +387,7 @@ unsafe fn make_g1e_gout(
         2 => {
             ia = 0_i32;
             while ia < (*envs).natm {
-                CINTg1e_nuc(g, envs, ia);
+                CINTg1e_nuc(std::slice::from_raw_parts_mut(g, leng), envs, ia);
                 (*envs).f_gout.expect("f_gout not set").call(
                     gout,
                     g,
