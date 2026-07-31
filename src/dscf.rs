@@ -456,50 +456,73 @@ pub fn dRf(
     // linearity this equals the full nbas^4 loop with ~8x fewer reverse passes.
     // Seeds stay OUTSIDE the reverse -- one cint call per reverse is the only
     // shape Enzyme compiles correctly.
+    // The quartet loop is embarrassingly parallel: each canonical quartet's
+    // reverse writes only into its own denv, and dR is a plain sum over them. So
+    // enumerate the quartets, split them into one contiguous block per thread,
+    // and reduce the per-thread partial sums IN BLOCK ORDER -- that keeps the
+    // result independent of thread scheduling, so repeated runs are bit-identical
+    // to each other (they differ from the serial version only by summation
+    // order, at round-off).
+    //
+    // Each thread gets its own copies of atm/bas/env1/env2. The kernels only read
+    // them, but dtwo_ad takes &mut, and they are under a kilobyte, so copying is
+    // free next to a 45150-quartet reverse.
     let (_, nbas) = nmol(atm, bas);
     let nshells = angl(bas, 0);
-
-    let mut dR = vec![0.0; env2.len()];
 
     let mut offs = vec![0usize; nbas + 1];
     for s in 0..nbas {
         offs[s + 1] = offs[s] + CINTcgto_cart(s, bas) as usize;
     }
 
-    let w = |a: usize, b: usize, c: usize, d: usize| -> f64 {
-        0.5 * (P[a * nshells + b] * P[c * nshells + d]
-            - 0.5 * P[a * nshells + c] * P[b * nshells + d])
-    };
-
-    let mut shls = vec![0; 4];
-
-    // buf/dbuf/denv hoisted out of the quartet loop: sized once to the largest
-    // block any quartet can need, then re-filled per quartet. Previously these
-    // were three vec![] per canonical quartet -- 135k allocations for
-    // benzene/STO-3G. Values are unchanged (both paths start from all-zeros).
-    let dmax = (0..nbas).map(|s| offs[s + 1] - offs[s]).max().unwrap_or(0);
-    let bufmax = dmax * dmax * dmax * dmax;
-    let mut buf = vec![0.0; bufmax];
-    let mut dbuf = vec![0.0; bufmax];
-    let mut denv = vec![0.0; env2.len()];
-
+    let mut quartets: Vec<(usize, usize, usize, usize)> = Vec::new();
     for i in 0..nbas {
-        let di = offs[i + 1] - offs[i];
-        let mu = offs[i];
-        shls[0] = i as i32;
         for j in 0..=i {
-            let dj = offs[j + 1] - offs[j];
-            let nu = offs[j];
-            shls[1] = j as i32;
             for k in 0..=i {
-                let dk = offs[k + 1] - offs[k];
-                let sig = offs[k];
-                shls[2] = k as i32;
                 let lmax = if k == i { j } else { k };
                 for l in 0..=lmax {
-                    let dl = offs[l + 1] - offs[l];
-                    let lam = offs[l];
-                    shls[3] = l as i32;
+                    quartets.push((i, j, k, l));
+                }
+            }
+        }
+    }
+
+    let nenv2 = env2.len();
+    let dmax = (0..nbas).map(|s| offs[s + 1] - offs[s]).max().unwrap_or(0);
+    let bufmax = dmax * dmax * dmax * dmax;
+    let offs_ref: &[usize] = &offs;
+
+    // one canonical-quartet block, run on its own thread
+    let worker = move |qs: &[(usize, usize, usize, usize)],
+                       atm: &mut [i32],
+                       bas: &mut [i32],
+                       env1: &mut [f64],
+                       env2: &mut [f64]|
+          -> Vec<f64> {
+        let w = |a: usize, b: usize, c: usize, d: usize| -> f64 {
+            0.5 * (P[a * nshells + b] * P[c * nshells + d]
+                - 0.5 * P[a * nshells + c] * P[b * nshells + d])
+        };
+
+        let mut dR = vec![0.0; nenv2];
+        let mut shls = vec![0; 4];
+        let mut buf = vec![0.0; bufmax];
+        let mut dbuf = vec![0.0; bufmax];
+        let mut denv = vec![0.0; nenv2];
+
+        for &(i, j, k, l) in qs {
+            let di = offs_ref[i + 1] - offs_ref[i];
+            let mu = offs_ref[i];
+            let dj = offs_ref[j + 1] - offs_ref[j];
+            let nu = offs_ref[j];
+            let dk = offs_ref[k + 1] - offs_ref[k];
+            let sig = offs_ref[k];
+            let dl = offs_ref[l + 1] - offs_ref[l];
+            let lam = offs_ref[l];
+            shls[0] = i as i32;
+            shls[1] = j as i32;
+            shls[2] = k as i32;
+            shls[3] = l as i32;
 
                     // the 8 permutation images of (i, j, k, l); keep only the
                     // first occurrence of each distinct ordered tuple so
@@ -594,11 +617,55 @@ pub fn dRf(
                         env2,
                         &mut denv,
                     );
-                    for t in 0..env2.len() {
+                    for t in 0..nenv2 {
                         dR[t] += denv[t];
                     }
-                }
-            }
+        }
+
+        dR
+    };
+
+    // One contiguous block of quartets per thread. Defaults to all available
+    // parallelism, but a caller that already parallelises above us (PySCF driving
+    // several gradients, a SLURM task pinned to fewer cores) must be able to stop
+    // us oversubscribing, so LIBRINT_NUM_THREADS overrides it. 1 means serial.
+    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .min(quartets.len().max(1));
+    let chunk = quartets.len().div_ceil(nthreads.max(1));
+
+    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
+        vec![worker(&quartets, atm, bas, env1, env2)]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = quartets
+                .chunks(chunk)
+                .map(|qs| {
+                    let mut atm_l = atm.to_vec();
+                    let mut bas_l = bas.to_vec();
+                    let mut env1_l = env1.to_vec();
+                    let mut env2_l = env2.to_vec();
+                    scope.spawn(move || {
+                        worker(qs, &mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    // reduce in block order so the result does not depend on thread scheduling
+    let mut dR = vec![0.0; nenv2];
+    for part in &partials {
+        for t in 0..nenv2 {
+            dR[t] += part[t];
         }
     }
 
