@@ -194,69 +194,7 @@ fn dSf(
     env2: &mut [f64],
     Q: &[f64],
 ) -> Vec<f64> {
-    let (_, nbas) = nmol(atm, bas);
-    let nshells = angl(bas, 0);
-
-    let mut dS = vec![0.0; env2.len()];
-
-    let mut buf;
-    let mut dbuf;
-    let mut denv;
-    let mut shls = vec![0; 4];
-
-    // scratch arena for CINT1e_drv + its shadow, allocated once instead of
-    // malloc'd inside every reverse (see the comment on `ovlp`)
-    let mut env: Vec<f64> = combine(env1, env2);
-    let (natm, _) = nmol(atm, bas);
-    let csize = int1e_cache_size_max(
-        Int1eOp::Ovlp,
-        atm,
-        natm as i32,
-        bas,
-        nbas as i32,
-        &mut env,
-    );
-    let mut cache = vec![0.0; csize];
-    let mut dcache = vec![0.0; csize];
-
-    let mut mu;
-    let mut nu;
-
-    mu = 0;
-    for i in 0..nbas {
-        shls[0] = i as i32;
-        let di = CINTcgto_cart(i, bas) as usize;
-        nu = 0;
-        for j in 0..nbas {
-            shls[1] = j as i32;
-            let dj = CINTcgto_cart(j, bas) as usize;
-
-            buf = vec![0.0; di * dj];
-            dbuf = vec![0.0; di * dj];
-
-            // batched adjoint seed with Q-weights (see dTf)
-            let mut c: usize = 0;
-            for nuj in nu..(nu + dj) {
-                for mui in mu..(mu + di) {
-                    dbuf[c] = Q[nuj * nshells + mui];
-                    c += 1;
-                }
-            }
-            denv = vec![0.0; env2.len()];
-            dcache.fill(0.0);
-            dovlp(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
-                &mut dcache,
-            );
-            for l in 0..env2.len() {
-                dS[l] += denv[l];
-            }
-            nu += dj;
-        }
-        mu += di;
-    }
-
-    dS
+    d1ef(Int1eOp::Ovlp, atm, bas, env1, env2, Q)
 }
 
 fn dTf(
@@ -266,63 +204,150 @@ fn dTf(
     env2: &mut [f64],
     P: &[f64],
 ) -> Vec<f64> {
-    let (_, nbas) = nmol(atm, bas);
+    d1ef(Int1eOp::Kin, atm, bas, env1, env2, P)
+}
+
+// The three 1e adjoint drivers (overlap, kinetic, nuclear) were identical apart
+// from which reverse they call and which weight matrix seeds the block, so they
+// share one implementation.
+//
+// Batched adjoint: seed a whole shell-pair block with its weights and run ONE
+// reverse; by linearity denv is the already-contracted sum_c W_c d(op)_c/denv.
+//
+// Parallel over shell pairs, same shape as dRf: one contiguous block of pairs per
+// thread, private accumulator per thread, reduced in block order so the result is
+// independent of thread scheduling. Honours LIBRINT_NUM_THREADS (1 = serial).
+fn d1ef(
+    op: Int1eOp,
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env1: &mut [f64],
+    env2: &mut [f64],
+    W: &[f64],
+) -> Vec<f64> {
+    let (natm, nbas) = nmol(atm, bas);
     let nshells = angl(bas, 0);
+    let nenv2 = env2.len();
 
-    let mut dT = vec![0.0; env2.len()];
+    let mut offs = vec![0usize; nbas + 1];
+    for s in 0..nbas {
+        offs[s + 1] = offs[s] + CINTcgto_cart(s, bas) as usize;
+    }
 
-    let mut buf;
-    let mut dbuf;
-    let mut denv;
-    let mut shls = vec![0; 4];
+    // scratch arena size for CINT1e_drv + its shadow, so the reverse never
+    // malloc's one internally (see the comment on `ovlp`)
+    let mut envc: Vec<f64> = combine(env1, env2);
+    let csize = int1e_cache_size_max(op, atm, natm as i32, bas, nbas as i32, &mut envc);
 
-    let mut env: Vec<f64> = combine(env1, env2);
-    let (natm, _) = nmol(atm, bas);
-    let csize =
-        int1e_cache_size_max(Int1eOp::Kin, atm, natm as i32, bas, nbas as i32, &mut env);
-    let mut cache = vec![0.0; csize];
-    let mut dcache = vec![0.0; csize];
+    let pairs: Vec<(usize, usize)> = (0..nbas)
+        .flat_map(|i| (0..nbas).map(move |j| (i, j)))
+        .collect();
 
-    let mut mu;
-    let mut nu;
+    let offs_ref: &[usize] = &offs;
+    let atm_ro: &[i32] = atm;
+    let bas_ro: &[i32] = bas;
+    let env1_ro: &[f64] = env1;
+    let env2_ro: &[f64] = env2;
 
-    mu = 0;
-    for i in 0..nbas {
-        shls[0] = i as i32;
-        let di = CINTcgto_cart(i, bas) as usize;
-        nu = 0;
-        for j in 0..nbas {
+    let worker = move |ps: &[(usize, usize)]| -> Vec<f64> {
+        let mut atm_l = atm_ro.to_vec();
+        let mut bas_l = bas_ro.to_vec();
+        let mut env1_l = env1_ro.to_vec();
+        let mut env2_l = env2_ro.to_vec();
+
+        let mut acc = vec![0.0; nenv2];
+        let mut shls = vec![0; 4];
+        let dmax = (0..nbas).map(|s| offs_ref[s + 1] - offs_ref[s]).max().unwrap_or(0);
+        let mut buf = vec![0.0; dmax * dmax];
+        let mut dbuf = vec![0.0; dmax * dmax];
+        let mut denv = vec![0.0; nenv2];
+        let mut cache = vec![0.0; csize];
+        let mut dcache = vec![0.0; csize];
+
+        for &(i, j) in ps {
+            let di = offs_ref[i + 1] - offs_ref[i];
+            let mu = offs_ref[i];
+            let dj = offs_ref[j + 1] - offs_ref[j];
+            let nu = offs_ref[j];
+            shls[0] = i as i32;
             shls[1] = j as i32;
-            let dj = CINTcgto_cart(j, bas) as usize;
 
-            buf = vec![0.0; di * dj];
-            dbuf = vec![0.0; di * dj];
-
-            // batched adjoint: seed the whole shell-pair block with its
-            // P-weights and run ONE reverse pass; by linearity denv is the
-            // already-contracted sum_c P_c dT_c/denv
+            let sz = di * dj;
+            buf[..sz].fill(0.0);
             let mut c: usize = 0;
             for nuj in nu..(nu + dj) {
                 for mui in mu..(mu + di) {
-                    dbuf[c] = P[nuj * nshells + mui];
+                    dbuf[c] = W[nuj * nshells + mui];
                     c += 1;
                 }
             }
-            denv = vec![0.0; env2.len()];
+            denv.fill(0.0);
             dcache.fill(0.0);
-            dkin(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
+            let args = (
+                &mut buf[..sz],
+                &mut dbuf[..sz],
+                &mut shls,
+                &mut atm_l,
+                &mut bas_l,
+                &mut env1_l,
+                &mut env2_l,
+                &mut denv,
+                &mut cache,
                 &mut dcache,
             );
-            for l in 0..env2.len() {
-                dT[l] += denv[l];
+            match op {
+                Int1eOp::Ovlp => dovlp(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                    args.9,
+                ),
+                Int1eOp::Kin => dkin(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                    args.9,
+                ),
+                Int1eOp::Nuc => dnuc(
+                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                    args.9,
+                ),
             }
-            nu += dj;
+            for l in 0..nenv2 {
+                acc[l] += denv[l];
+            }
         }
-        mu += di;
-    }
 
-    dT
+        acc
+    };
+
+    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|t| *t >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+        })
+        .min(pairs.len().max(1));
+    let chunk = pairs.len().div_ceil(nthreads.max(1));
+
+    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
+        vec![worker(&pairs)]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pairs
+                .chunks(chunk)
+                .map(|ps| scope.spawn(move || worker(ps)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    let mut out = vec![0.0; nenv2];
+    for part in &partials {
+        for l in 0..nenv2 {
+            out[l] += part[l];
+        }
+    }
+    out
 }
 
 fn dVf(
@@ -332,61 +357,7 @@ fn dVf(
     env2: &mut [f64],
     P: &[f64],
 ) -> Vec<f64> {
-    let (_, nbas) = nmol(atm, bas);
-    let nshells = angl(bas, 0);
-
-    let mut dV = vec![0.0; env2.len()];
-
-    let mut buf;
-    let mut dbuf;
-    let mut denv;
-    let mut shls = vec![0; 4];
-
-    let mut env: Vec<f64> = combine(env1, env2);
-    let (natm, _) = nmol(atm, bas);
-    let csize =
-        int1e_cache_size_max(Int1eOp::Nuc, atm, natm as i32, bas, nbas as i32, &mut env);
-    let mut cache = vec![0.0; csize];
-    let mut dcache = vec![0.0; csize];
-
-    let mut mu;
-    let mut nu;
-
-    mu = 0;
-    for i in 0..nbas {
-        shls[0] = i as i32;
-        let di = CINTcgto_cart(i, bas) as usize;
-        nu = 0;
-        for j in 0..nbas {
-            shls[1] = j as i32;
-            let dj = CINTcgto_cart(j, bas) as usize;
-
-            buf = vec![0.0; di * dj];
-            dbuf = vec![0.0; di * dj];
-
-            // batched adjoint seed (see dTf)
-            let mut c: usize = 0;
-            for nuj in nu..(nu + dj) {
-                for mui in mu..(mu + di) {
-                    dbuf[c] = P[nuj * nshells + mui];
-                    c += 1;
-                }
-            }
-            denv = vec![0.0; env2.len()];
-            dcache.fill(0.0);
-            dnuc(
-                &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv, &mut cache,
-                &mut dcache,
-            );
-            for l in 0..env2.len() {
-                dV[l] += denv[l];
-            }
-            nu += dj;
-        }
-        mu += di;
-    }
-
-    dV
+    d1ef(Int1eOp::Nuc, atm, bas, env1, env2, P)
 }
 
 pub fn dHcoreg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
