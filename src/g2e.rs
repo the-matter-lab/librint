@@ -313,7 +313,13 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
         j;
     }
 }
-pub unsafe fn CINTg0_2e_2d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// `g` is a slice, not a raw pointer, so its data pointer is marked noalias:
+// that is what tells LLVM the VRR/HRR stores into the g-buffer cannot clobber
+// the reads of `bc` and of the env/atm data hanging off `envs`. The body keeps
+// using a raw pointer derived from it (a pointer based on a noalias parameter
+// inherits the guarantee), so the index arithmetic is untouched.
+pub unsafe fn CINTg0_2e_2d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let nroots: i32 = (*envs).nrys_roots;
     let nmax: i32 = (*envs).li_ceil + (*envs).lj_ceil;
     let mmax: i32 = (*envs).lk_ceil + (*envs).ll_ceil;
@@ -2445,7 +2451,9 @@ unsafe fn _g0_2d4d_3000(g: *mut f64, bc: *mut Rys2eT, _envs: *mut CINTEnvVars) {
     *g.offset(23_isize) = *c0z.offset(1_isize) * *g.offset(21_isize)
         + 2_f64 * *b10.offset(1_isize) * *g.offset(19_isize);
 }
-pub unsafe fn CINTg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// See CINTg0_2e_2d for why `g` is a slice.
+pub unsafe fn CINTg0_2e_2d4d_unrolled(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let type_ijkl: i32 = (*envs).li_ceil << 6_i32
         | (*envs).lj_ceil << 4_i32
         | (*envs).lk_ceil << 2_i32
@@ -5364,7 +5372,9 @@ unsafe fn _srg0_2d4d_3000(g: *mut f64, bc: *mut Rys2eT, _envs: *mut CINTEnvVars)
     *g.offset(47_isize) = *c0z.offset(3_isize) * *g.offset(43_isize)
         + 2_f64 * *b10.offset(3_isize) * *g.offset(39_isize);
 }
-pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// See CINTg0_2e_2d for why `g` is a slice.
+pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let type_ijkl: i32 = (*envs).li_ceil << 6_i32
         | (*envs).lj_ceil << 4_i32
         | (*envs).lk_ceil << 2_i32
@@ -5520,21 +5530,21 @@ pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut
         (*envs).lj_ceil
     );
 }
-pub unsafe fn CINTg0_2e_lj2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_lj2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_lj2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_lj2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_kj2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_kj2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_kj2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_kj2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_ik2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_ik2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_ik2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_ik2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_il2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_il2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_il2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_il2d_4d(g.as_mut_ptr(), envs);
 }
 pub unsafe fn CINTg0_2e(
     g: *mut f64,
@@ -5676,10 +5686,13 @@ pub unsafe fn CINTg0_2e(
         irys += 1;
         irys;
     }
+    // g-buffer length as allocated by the CINT2e_*_loop callers; the transforms
+    // take it as a slice for the noalias information (see CINTg0_2e_2d).
+    let leng = ((*envs).g_size * 3_i32 * ((1_i32 << (*envs).gbits) + 1_i32)) as usize;
     (*envs)
         .f_g0_2d4d
         .expect("f_g0_2d4d not set by CINTinit_int2e_EnvVars")
-        .call(g, bc, envs);
+        .call(std::slice::from_raw_parts_mut(g, leng), bc, envs);
     1_i32
 }
 
@@ -5688,10 +5701,10 @@ impl G0_2d4d {
     ///
     /// # Safety
     ///
-    /// `g` must point at a g-buffer of at least `envs.g_size` doubles and `envs`
-    /// must be the fully initialised `CINTEnvVars` for this quartet, exactly as
-    /// the previous transmuted function pointer required.
-    unsafe fn call(self, g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    /// `envs` must be the fully initialised `CINTEnvVars` for this quartet,
+    /// exactly as the previous transmuted function pointer required. `g` is a
+    /// slice so the transforms get `noalias` on the g-buffer.
+    unsafe fn call(self, g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
         match self {
             G0_2d4d::Unrolled => CINTg0_2e_2d4d_unrolled(g, bc, envs),
             G0_2d4d::SrUnrolled => CINTsrg0_2e_2d4d_unrolled(g, bc, envs),

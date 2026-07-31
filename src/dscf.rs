@@ -93,6 +93,15 @@ pub fn nuc(
 
 // 2e integral block on the AD-friendly rys kernel (src/eri.rs) -- the memory-
 // safe path for the Enzyme reverse (dtwo_ad): one shell quartet per reverse.
+// NOTE on combine(): this allocates a Vec inside the differentiated region on
+// every call, which the earlier perf notes flagged as the most promising
+// autodiff-overhead fix. It was tried and it is NOT the problem. Replacing it
+// with a caller-owned Duplicated scratch buffer filled by copy_from_slice drove
+// the in-region allocation count to a measured 0 per call and left the 2e
+// reverse unchanged (6.19s vs 6.08s, i.e. within noise) -- so the ~36% of the
+// reverse that perf attributes to glibc malloc is Enzyme's own tape, not this.
+// Worse, that version silently produced an all-zero gradient: Enzyme did not
+// propagate the adjoint back through the memcpy into env2. Keep combine().
 #[autodiff_reverse(dtwo_ad, Duplicated, Const, Const, Const, Const, Duplicated)]
 pub fn two_ad(
     out: &mut [f64],

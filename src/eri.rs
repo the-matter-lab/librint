@@ -469,6 +469,13 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
             let akl = ak + al;
             let ekl_val = q.rr_kl * ak * al / akl;
             let ccekl = ekl_val - q.log_rr_kl - env[q.pck + kp].abs().ln() - log_maxcl;
+            // NOTE: `continue` here (and for cceij below), not a multiplicative
+            // mask. Masking makes the primitive loop nest straight-line and is
+            // exactly bit-identical (a masked primitive gets fac == 0, so a
+            // g-buffer of zeros, so it adds +0.0), but it was measured SLOWER:
+            // primal 0.300s -> 0.338s and the 2e reverse 6.08s -> 6.56s. The
+            // data-dependent control flow is not what makes Enzyme's reverse
+            // allocate; removing it only adds primitive work.
             if ccekl > q.expcutoff {
                 continue;
             }
