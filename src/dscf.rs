@@ -472,9 +472,16 @@ pub fn dRf(
     };
 
     let mut shls = vec![0; 4];
-    let mut buf;
-    let mut dbuf;
-    let mut denv;
+
+    // buf/dbuf/denv hoisted out of the quartet loop: sized once to the largest
+    // block any quartet can need, then re-filled per quartet. Previously these
+    // were three vec![] per canonical quartet -- 135k allocations for
+    // benzene/STO-3G. Values are unchanged (both paths start from all-zeros).
+    let dmax = (0..nbas).map(|s| offs[s + 1] - offs[s]).max().unwrap_or(0);
+    let bufmax = dmax * dmax * dmax * dmax;
+    let mut buf = vec![0.0; bufmax];
+    let mut dbuf = vec![0.0; bufmax];
+    let mut denv = vec![0.0; env2.len()];
 
     for i in 0..nbas {
         let di = offs[i + 1] - offs[i];
@@ -518,8 +525,9 @@ pub fn dRf(
                         }
                     }
 
-                    buf = vec![0.0; di * dj * dk * dl];
-                    dbuf = vec![0.0; di * dj * dk * dl];
+                    let sz = di * dj * dk * dl;
+                    buf[..sz].fill(0.0);
+                    dbuf[..sz].fill(0.0);
 
                     let mut c: usize = 0;
                     for laml in lam..(lam + dl) {
@@ -557,7 +565,7 @@ pub fn dRf(
                             }
                         }
                     }
-                    denv = vec![0.0; env2.len()];
+                    denv.fill(0.0);
                     // The only memory-safe 2e reverse is the eri.rs rys kernel
                     // (cartesian, l <= LMAX, any nctr, omega == 0). Outside that
                     // domain the c2rust reverse corrupts memory, so fail loud
@@ -577,7 +585,14 @@ pub fn dRf(
                         );
                     }
                     dtwo_ad(
-                        &mut buf, &mut dbuf, &mut shls, atm, bas, env1, env2, &mut denv,
+                        &mut buf[..sz],
+                        &mut dbuf[..sz],
+                        &mut shls,
+                        atm,
+                        bas,
+                        env1,
+                        env2,
+                        &mut denv,
                     );
                     for t in 0..env2.len() {
                         dR[t] += denv[t];
