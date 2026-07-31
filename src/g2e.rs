@@ -219,22 +219,30 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
     let mut ofz: i32 = 0;
     let mut ofkz: i32 = 0;
     let mut oflz: i32 = 0;
-    let mut i_nx: [i32; 136] = [0; 136];
-    let mut i_ny: [i32; 136] = [0; 136];
-    let mut i_nz: [i32; 136] = [0; 136];
-    let mut j_nx: [i32; 136] = [0; 136];
-    let mut j_ny: [i32; 136] = [0; 136];
-    let mut j_nz: [i32; 136] = [0; 136];
-    let mut k_nx: [i32; 136] = [0; 136];
-    let mut k_ny: [i32; 136] = [0; 136];
-    let mut k_nz: [i32; 136] = [0; 136];
-    let mut l_nx: [i32; 136] = [0; 136];
-    let mut l_ny: [i32; 136] = [0; 136];
-    let mut l_nz: [i32; 136] = [0; 136];
-    CINTcart_comp(i_nx.as_mut_ptr(), i_ny.as_mut_ptr(), i_nz.as_mut_ptr(), i_l);
-    CINTcart_comp(j_nx.as_mut_ptr(), j_ny.as_mut_ptr(), j_nz.as_mut_ptr(), j_l);
-    CINTcart_comp(k_nx.as_mut_ptr(), k_ny.as_mut_ptr(), k_nz.as_mut_ptr(), k_l);
-    CINTcart_comp(l_nx.as_mut_ptr(), l_ny.as_mut_ptr(), l_nz.as_mut_ptr(), l_l);
+    // 12 x 136 i32 = 6528 B of memset per shell quartet, all of it dead:
+    // CINTcart_comp writes the first nf entries of each triple and only those
+    // are read below (j < nfj, l < nfl, k < nfk, i < nfi). Upstream libcint
+    // declares these uninitialised; the zero-init is a c2rust artifact. Same
+    // pattern as the u/bc fix in CINTg0_2e.
+    let mut store: [std::mem::MaybeUninit<i32>; 136 * 12] =
+        [const { std::mem::MaybeUninit::uninit() }; 136 * 12];
+    let base: *mut i32 = store.as_mut_ptr() as *mut i32;
+    let i_nx: *mut i32 = base;
+    let i_ny: *mut i32 = base.add(136);
+    let i_nz: *mut i32 = base.add(136 * 2);
+    let j_nx: *mut i32 = base.add(136 * 3);
+    let j_ny: *mut i32 = base.add(136 * 4);
+    let j_nz: *mut i32 = base.add(136 * 5);
+    let k_nx: *mut i32 = base.add(136 * 6);
+    let k_ny: *mut i32 = base.add(136 * 7);
+    let k_nz: *mut i32 = base.add(136 * 8);
+    let l_nx: *mut i32 = base.add(136 * 9);
+    let l_ny: *mut i32 = base.add(136 * 10);
+    let l_nz: *mut i32 = base.add(136 * 11);
+    CINTcart_comp(i_nx, i_ny, i_nz, i_l);
+    CINTcart_comp(j_nx, j_ny, j_nz, j_l);
+    CINTcart_comp(k_nx, k_ny, k_nz, k_l);
+    CINTcart_comp(l_nx, l_ny, l_nz, l_l);
     ofx = 0_i32;
     ofy = (*envs).g_size;
     ofz = (*envs).g_size * 2_i32;
@@ -243,14 +251,14 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
     while j < nfj {
         l = 0_i32;
         while l < nfl {
-            oflx = ofx + dj * j_nx[j as usize] + dl * l_nx[l as usize];
-            ofly = ofy + dj * j_ny[j as usize] + dl * l_ny[l as usize];
-            oflz = ofz + dj * j_nz[j as usize] + dl * l_nz[l as usize];
+            oflx = ofx + dj * *j_nx.offset(j as isize) + dl * *l_nx.offset(l as isize);
+            ofly = ofy + dj * *j_ny.offset(j as isize) + dl * *l_ny.offset(l as isize);
+            oflz = ofz + dj * *j_nz.offset(j as isize) + dl * *l_nz.offset(l as isize);
             k = 0_i32;
             while k < nfk {
-                ofkx = oflx + dk * k_nx[k as usize];
-                ofky = ofly + dk * k_ny[k as usize];
-                ofkz = oflz + dk * k_nz[k as usize];
+                ofkx = oflx + dk * *k_nx.offset(k as isize);
+                ofky = ofly + dk * *k_ny.offset(k as isize);
+                ofkz = oflz + dk * *k_nz.offset(k as isize);
                 match i_l {
                     0 => {
                         *idx.offset(n as isize) = ofkx;
@@ -294,9 +302,11 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
                     _ => {
                         i = 0_i32;
                         while i < nfi {
-                            *idx.offset(n as isize) = ofkx + di * i_nx[i as usize];
-                            *idx.offset((n + 1_i32) as isize) = ofky + di * i_ny[i as usize];
-                            *idx.offset((n + 2_i32) as isize) = ofkz + di * i_nz[i as usize];
+                            *idx.offset(n as isize) = ofkx + di * *i_nx.offset(i as isize);
+                            *idx.offset((n + 1_i32) as isize) =
+                                ofky + di * *i_ny.offset(i as isize);
+                            *idx.offset((n + 2_i32) as isize) =
+                                ofkz + di * *i_nz.offset(i as isize);
                             n += 3_i32;
                             i += 1;
                             i;
