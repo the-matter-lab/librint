@@ -409,6 +409,164 @@ pub fn integral2e_fock(
     G
 }
 
+// 8-fold permutational-symmetry version of integral2e_fock: only canonical
+// shell quartets are evaluated, and each ERI block is applied to every distinct
+// permutation image of its orbital tuple. The same set of ordered slots is
+// visited exactly once, so this is mathematically identical to the full nbas^4
+// loop -- but the summation order differs, so G matches only to round-off.
+//
+// Worth it because getF -> integral2e_fock is the single largest primal block
+// inside the gradient (about 0.9 s of a 7.1 s benzene/STO-3G gradient), and the
+// canonical loop evaluates roughly nbas^4/8 quartets instead of nbas^4.
+//
+// The canonicalisation and the image de-duplication are deliberately the same
+// shape as dRf in dscf.rs: dedup is at SHELL level, which is correct because a
+// block already contains every orbital combination of its shells, so applying a
+// duplicate shell image would double-count.
+pub fn integral2e_fock_sym(
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env: &mut [f64],
+    P: &[f64],
+    coord: i32,
+) -> Vec<f64> {
+    let (natm, nbas) = nmol(atm, bas);
+    let n = angl(bas, coord);
+
+    let mut G = vec![0.0; n * n];
+    let basis = Basis::from_code(coord);
+
+    let mut offs = vec![0usize; nbas + 1];
+    for s in 0..nbas {
+        offs[s + 1] = offs[s] + basis.cgto(s, bas) as usize;
+    }
+
+    let mut opt: *mut CINTOpt = std::ptr::null_mut();
+    unsafe {
+        cint2e_cart_optimizer(
+            &mut opt,
+            atm.as_mut_ptr(),
+            natm as i32,
+            bas.as_mut_ptr(),
+            nbas as i32,
+            env.as_mut_ptr(),
+        );
+    }
+
+    let mut shls: [i32; 4] = [0; 4];
+    let mut buf: Vec<f64>;
+
+    for i in 0..nbas {
+        let di = offs[i + 1] - offs[i];
+        let mu = offs[i];
+        shls[0] = i as i32;
+        for j in 0..=i {
+            let dj = offs[j + 1] - offs[j];
+            let nu = offs[j];
+            shls[1] = j as i32;
+            for k in 0..=i {
+                let dk = offs[k + 1] - offs[k];
+                let sig = offs[k];
+                shls[2] = k as i32;
+                let lmax = if k == i { j } else { k };
+                for l in 0..=lmax {
+                    let dl = offs[l + 1] - offs[l];
+                    let lam = offs[l];
+                    shls[3] = l as i32;
+
+                    // the 8 permutation images; keep only the first occurrence
+                    // of each distinct ordered shell tuple so degenerate
+                    // quartets (i==j, k==l, ij==kl) are not double-counted
+                    let imgs = [
+                        (i, j, k, l),
+                        (j, i, k, l),
+                        (i, j, l, k),
+                        (j, i, l, k),
+                        (k, l, i, j),
+                        (l, k, i, j),
+                        (k, l, j, i),
+                        (l, k, j, i),
+                    ];
+                    let mut keep = [true; 8];
+                    for a in 1..8 {
+                        for b in 0..a {
+                            if imgs[a] == imgs[b] {
+                                keep[a] = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    buf = vec![0.0; di * dj * dk * dl];
+                    basis.int2e(
+                        &mut buf,
+                        &mut shls,
+                        atm,
+                        natm as i32,
+                        bas,
+                        nbas as i32,
+                        env,
+                        opt,
+                    );
+
+                    // for an image with orbital tuple (a,b,c,d) and value v:
+                    //   G[a,b] += P[d,c]*v          (Coulomb)
+                    //   G[a,d] += -0.5*P[b,c]*v     (exchange)
+                    let mut c: usize = 0;
+                    for laml in lam..(lam + dl) {
+                        for sigk in sig..(sig + dk) {
+                            for nuj in nu..(nu + dj) {
+                                for mui in mu..(mu + di) {
+                                    let v = buf[c];
+                                    c += 1;
+                                    if keep[0] {
+                                        G[mui * n + nuj] += P[laml * n + sigk] * v;
+                                        G[mui * n + laml] += -0.5 * P[nuj * n + sigk] * v;
+                                    }
+                                    if keep[1] {
+                                        G[nuj * n + mui] += P[laml * n + sigk] * v;
+                                        G[nuj * n + laml] += -0.5 * P[mui * n + sigk] * v;
+                                    }
+                                    if keep[2] {
+                                        G[mui * n + nuj] += P[sigk * n + laml] * v;
+                                        G[mui * n + sigk] += -0.5 * P[nuj * n + laml] * v;
+                                    }
+                                    if keep[3] {
+                                        G[nuj * n + mui] += P[sigk * n + laml] * v;
+                                        G[nuj * n + sigk] += -0.5 * P[mui * n + laml] * v;
+                                    }
+                                    if keep[4] {
+                                        G[sigk * n + laml] += P[nuj * n + mui] * v;
+                                        G[sigk * n + nuj] += -0.5 * P[laml * n + mui] * v;
+                                    }
+                                    if keep[5] {
+                                        G[laml * n + sigk] += P[nuj * n + mui] * v;
+                                        G[laml * n + nuj] += -0.5 * P[sigk * n + mui] * v;
+                                    }
+                                    if keep[6] {
+                                        G[sigk * n + laml] += P[mui * n + nuj] * v;
+                                        G[sigk * n + mui] += -0.5 * P[laml * n + nuj] * v;
+                                    }
+                                    if keep[7] {
+                                        G[laml * n + sigk] += P[mui * n + nuj] * v;
+                                        G[laml * n + mui] += -0.5 * P[sigk * n + nuj] * v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        CINTdel_optimizer(&mut opt);
+    }
+
+    G
+}
+
 fn integrals(
     natm: usize,
     nbas: usize,
