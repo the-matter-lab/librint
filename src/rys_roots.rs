@@ -3012,6 +3012,19 @@ static mut POLY_LARGEX_WW: [f64; 496] = [
     7.252_608_539_161_956e-42_f64,
     2.802_570_929_318_941e-47_f64,
 ];
+// Do NOT mark this or the Schmidt/Jacobi/Wheeler helpers #[inline(never)].
+//
+// It looks like it should help: they hold large fixed stack arrays for the
+// high-nroots path ([f64; 1056] and [f64; 1088], 8448 and 8704 bytes), Enzyme
+// heapifies stack allocations that must survive into the reverse pass (the IR
+// shows "malloc(i64 8704), !enzyme_fromstack"), and keeping them out of the hot
+// CINTrys_roots frame ought to stop a malloc+free on every rys-roots call.
+// Measured: it makes things much WORSE -- dRg 6.14s -> 10.00s (+63%) and
+// dHcoreg +100% on benzene/STO-3G. Inlining is what lets LLVM prove these
+// branches dead for the actual nroots and delete them (allocas included);
+// out-of-line they survive as real calls that Enzyme has to differentiate.
+// The 8704-byte heapifications in the PrintPerf log are static decisions for
+// code paths that nroots <= 5 never executes.
 unsafe fn segment_solve(
     n: i32,
     x: f64,
