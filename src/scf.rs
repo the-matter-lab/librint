@@ -433,7 +433,6 @@ pub fn integral2e_fock_sym(
     let (natm, nbas) = nmol(atm, bas);
     let n = angl(bas, coord);
 
-    let mut G = vec![0.0; n * n];
     let basis = Basis::from_code(coord);
 
     let mut offs = vec![0usize; nbas + 1];
@@ -441,38 +440,67 @@ pub fn integral2e_fock_sym(
         offs[s + 1] = offs[s] + basis.cgto(s, bas) as usize;
     }
 
-    let mut opt: *mut CINTOpt = std::ptr::null_mut();
-    unsafe {
-        cint2e_cart_optimizer(
-            &mut opt,
-            atm.as_mut_ptr(),
-            natm as i32,
-            bas.as_mut_ptr(),
-            nbas as i32,
-            env.as_mut_ptr(),
-        );
-    }
-
-    let mut shls: [i32; 4] = [0; 4];
-    let mut buf: Vec<f64>;
-
+    // Parallel over canonical quartets, same shape as dRf: one contiguous block
+    // per thread, a private G per thread, reduced in block order so the result
+    // does not depend on thread scheduling. Each thread also builds its OWN
+    // CINTOpt -- sharing one across threads would mean sharing mutable optimizer
+    // state. Thread count follows LIBRINT_NUM_THREADS, 1 meaning serial.
+    let mut quartets: Vec<(usize, usize, usize, usize)> = Vec::new();
     for i in 0..nbas {
-        let di = offs[i + 1] - offs[i];
-        let mu = offs[i];
-        shls[0] = i as i32;
         for j in 0..=i {
-            let dj = offs[j + 1] - offs[j];
-            let nu = offs[j];
-            shls[1] = j as i32;
             for k in 0..=i {
-                let dk = offs[k + 1] - offs[k];
-                let sig = offs[k];
-                shls[2] = k as i32;
                 let lmax = if k == i { j } else { k };
                 for l in 0..=lmax {
-                    let dl = offs[l + 1] - offs[l];
-                    let lam = offs[l];
-                    shls[3] = l as i32;
+                    quartets.push((i, j, k, l));
+                }
+            }
+        }
+    }
+
+    let offs_ref: &[usize] = &offs;
+    let atm_ro: &[i32] = atm;
+    let bas_ro: &[i32] = bas;
+    let env_ro: &[f64] = env;
+
+    let worker = move |qs: &[(usize, usize, usize, usize)]| -> Vec<f64> {
+        let mut G = vec![0.0; n * n];
+        let mut atm_l = atm_ro.to_vec();
+        let mut bas_l = bas_ro.to_vec();
+        let mut env_l = env_ro.to_vec();
+
+        let mut opt: *mut CINTOpt = std::ptr::null_mut();
+        unsafe {
+            cint2e_cart_optimizer(
+                &mut opt,
+                atm_l.as_mut_ptr(),
+                natm as i32,
+                bas_l.as_mut_ptr(),
+                nbas as i32,
+                env_l.as_mut_ptr(),
+            );
+        }
+
+        let mut shls: [i32; 4] = [0; 4];
+        let mut buf: Vec<f64>;
+
+        for &(i, j, k, l) in qs {
+            let di = offs_ref[i + 1] - offs_ref[i];
+            let mu = offs_ref[i];
+            let dj = offs_ref[j + 1] - offs_ref[j];
+            let nu = offs_ref[j];
+            let dk = offs_ref[k + 1] - offs_ref[k];
+            let sig = offs_ref[k];
+            let dl = offs_ref[l + 1] - offs_ref[l];
+            let lam = offs_ref[l];
+            shls[0] = i as i32;
+            shls[1] = j as i32;
+            shls[2] = k as i32;
+            shls[3] = l as i32;
+            {
+                {
+                    let atm = &mut atm_l;
+                    let bas = &mut bas_l;
+                    let env = &mut env_l;
 
                     // the 8 permutation images; keep only the first occurrence
                     // of each distinct ordered shell tuple so degenerate
@@ -558,10 +586,43 @@ pub fn integral2e_fock_sym(
                 }
             }
         }
-    }
 
-    unsafe {
-        CINTdel_optimizer(&mut opt);
+        unsafe {
+            CINTdel_optimizer(&mut opt);
+        }
+
+        G
+    };
+
+    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|t| *t >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+        })
+        .min(quartets.len().max(1));
+    let chunk = quartets.len().div_ceil(nthreads.max(1));
+
+    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
+        vec![worker(&quartets)]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = quartets
+                .chunks(chunk)
+                .map(|qs| scope.spawn(move || worker(qs)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    let mut G = vec![0.0; n * n];
+    for part in &partials {
+        for t in 0..n * n {
+            G[t] += part[t];
+        }
     }
 
     G
