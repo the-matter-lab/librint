@@ -1,0 +1,39 @@
+# Standalone package, deliberately NOT a member of anything above it.
+#
+# The root package is `crate-type = ["cdylib"]` because autodiff needs fat LTO
+# and cargo will not apply fat LTO to a cdylib+rlib mix. But a bin cannot link
+# a cdylib. Rather than make the root manifest flip back and forth (which is
+# what the old out-of-tree /tmp harness existed to avoid), this package
+# re-declares the same sources as an rlib and hangs the bins off that.
+#
+# `[workspace]` below is empty on purpose: it declares this directory its own
+# workspace root so cargo never tries to resolve it against a parent.
+#
+# `bench` is singular so cargo does not auto-discover it as a `[[bench]]`
+# target directory (that would be `benches/`). A root `cargo build` ignores it.
+[workspace]
+
+[package]
+name = "librint-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "0.2.155"
+faer = "0.19.0"
+
+[profile.release]
+lto = "fat"
+debug = 0
+
+# Same sources as the root package, exposed as an rlib. Relative, so this
+# measures the live working tree with no copy step.
+[lib]
+name = "librint"
+path = "../src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "gradtime"
+path = "gradtime.rs"
