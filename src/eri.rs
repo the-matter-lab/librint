@@ -514,6 +514,11 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
                     // one rys root at a time: fill the per-root g-buffers, then
                     // accumulate this root's gout product straight into out
                     // (summing over roots via the += is the CINTgout2e root sum)
+                    if q.nmax == 0 && q.mmax == 0 {
+                        // (ss|ss): one root, gx = gy = 1, gz = w * fac1
+                        out[0] += w[0] * fac1;
+                        continue;
+                    }
                     for r in 0..nroots {
                         prim_g_root(
                             &mut gx, &mut gy, &mut gz, q, aij, akl, a0, fac1, u[r], w[r], rij, rkl,
