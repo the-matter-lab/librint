@@ -454,6 +454,10 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let mut gx = [0.0f64; G];
     let mut gy = [0.0f64; G];
     let mut gz = [0.0f64; G];
+    // hoisted like the g-buffers: a loop-local array that the reverse needs
+    // is heap-allocated by Enzyme once per primitive quartet
+    let mut u = [0.0f64; NRMAX];
+    let mut w = [0.0f64; NRMAX];
 
     let (i_nx, i_ny, i_nz) = cart_comp(q.li);
     let (j_nx, j_ny, j_nz) = cart_comp(q.lj);
@@ -507,8 +511,6 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
                     ];
                     let fac = fac1j * env[q.pci + ip] * (-eij_val).exp() * ekl;
 
-                    let mut u = [0.0f64; NRMAX];
-                    let mut w = [0.0f64; NRMAX];
                     let (a0, fac1, rijrkl) = prim_prep(q, aij, akl, fac, rij, rkl, &mut u, &mut w);
 
                     // one rys root at a time: fill the per-root g-buffers, then
