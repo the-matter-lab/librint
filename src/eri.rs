@@ -391,7 +391,11 @@ fn prim_g_root<const G: usize>(
             // to i, from l to k).
             let rx = -q.rirj[ax];
             for i in 1..q.li + 1 {
-                for j in 0..nmax - i + 1 {
+                // rectangular on purpose (the exact bound is nmax - i + 1): a
+                // bound that depends on `i` makes Enzyme allocate its caches
+                // once per `i` iteration. The extra entries for i >= 2 are
+                // never read by the contraction.
+                for j in 0..nmax {
                     for l in 0..mmax + 1 {
                         let p = j * dj + l * dl + i * di;
                         gax[p] = rx * gax[p - di] + gax[p - di + dj];
@@ -401,7 +405,8 @@ fn prim_g_root<const G: usize>(
             let rx = -q.rkrl[ax];
             for j in 0..q.lj + 1 {
                 for k in 1..q.lk + 1 {
-                    for l in 0..mmax - k + 1 {
+                    // rectangular, as above (exact bound: mmax - k + 1)
+                    for l in 0..mmax {
                         let p = j * dj + l * dl + k * dk;
                         for n in p..p + dk {
                             gax[n] = rx * gax[n - dk] + gax[n - dk + dl];
