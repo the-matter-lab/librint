@@ -11,6 +11,12 @@ use crate::linalg::matmult;
 use crate::scf::{angl, integral1e, integral2e_fock_sym, nmol};
 use crate::utils::{combine, split};
 
+// The 1e scratch arena holds f64 and i32 regions; hand it to the differentiated
+// functions as untyped bytes so no element type is claimed for it.
+fn arena_bytes(v: &mut [f64]) -> &mut [std::mem::MaybeUninit<u8>] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 8) }
+}
+
 // `cache` is CINT1e_drv's scratch arena, passed in rather than malloc'd inside.
 // It is Duplicated, not Const: the drv puts its gctr accumulator at the front of
 // the arena, so the adjoint of `out` flows back to `env2` *through* the cache --
@@ -24,7 +30,7 @@ pub fn ovlp(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
-    cache: &mut [f64],
+    cache: &mut [std::mem::MaybeUninit<u8>],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
@@ -49,7 +55,7 @@ pub fn kin(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
-    cache: &mut [f64],
+    cache: &mut [std::mem::MaybeUninit<u8>],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
@@ -74,7 +80,7 @@ pub fn nuc(
     bas: &mut [i32],
     env1: &mut [f64],
     env2: &mut [f64],
-    cache: &mut [f64],
+    cache: &mut [std::mem::MaybeUninit<u8>],
 ) {
     let (natm, nbas) = nmol(atm, bas);
     let mut env: Vec<f64> = combine(env1, env2);
@@ -171,7 +177,7 @@ pub fn dS_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec
                     dcache.fill(0.0);
                     dovlp(
                         &mut buf, &mut dbuf, &mut shls, atm, bas, &mut env1, &mut env2, &mut denv,
-                        &mut cache, &mut dcache,
+                        arena_bytes(&mut cache), arena_bytes(&mut dcache),
                     );
                     for l in 0..env2.len() {
                         dS[(nuj * nshells + mui) * env2.len() + l] = denv[l];
@@ -295,8 +301,8 @@ fn d1ef(
                 &mut env1_l,
                 &mut env2_l,
                 &mut denv,
-                &mut cache,
-                &mut dcache,
+                arena_bytes(&mut cache),
+                arena_bytes(&mut dcache),
             );
             match op {
                 Int1eOp::Ovlp => dovlp(
