@@ -469,6 +469,29 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let (k_nx, k_ny, k_nz) = cart_comp(q.lk);
     let (l_nx, l_ny, l_nz) = cart_comp(q.ll);
 
+    // bra primitive-pair data, once per quartet instead of once per ket
+    // primitive pair (CINTset_pairdata): [aij, cceij, exp(-eij), rij]
+    let mut pair_ij = vec![[0.0f64; 6]; q.j_prim * q.i_prim];
+    for jp in 0..q.j_prim {
+        let aj = env[q.paj + jp];
+        let log_maxcj = env[q.pcj + jp].abs().ln();
+        for ip in 0..q.i_prim {
+            let ai = env[q.pai + ip];
+            let aij = ai + aj;
+            let eij_val = q.rr_ij * ai * aj / aij;
+            let cceij = eij_val - q.log_rr_ij - env[q.pci + ip].abs().ln() - log_maxcj;
+            let wj = aj / aij;
+            pair_ij[jp * q.i_prim + ip] = [
+                aij,
+                cceij,
+                (-eij_val).exp(),
+                q.ri[0] + wj * (q.rj[0] - q.ri[0]),
+                q.ri[1] + wj * (q.rj[1] - q.ri[1]),
+                q.ri[2] + wj * (q.rj[2] - q.ri[2]),
+            ];
+        }
+    }
+
     for lp in 0..q.l_prim {
         let al = env[q.pal + lp];
         let fac1l = q.common_factor * env[q.pcl + lp];
@@ -497,24 +520,14 @@ fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
             let ekl = (-ekl_val).exp();
             let fac1k = fac1l * env[q.pck + kp];
             for jp in 0..q.j_prim {
-                let aj = env[q.paj + jp];
                 let fac1j = fac1k * env[q.pcj + jp];
-                let log_maxcj = env[q.pcj + jp].abs().ln();
                 for ip in 0..q.i_prim {
-                    let ai = env[q.pai + ip];
-                    let aij = ai + aj;
-                    let eij_val = q.rr_ij * ai * aj / aij;
-                    let cceij = eij_val - q.log_rr_ij - env[q.pci + ip].abs().ln() - log_maxcj;
+                    let [aij, cceij, eij, rx, ry, rz] = pair_ij[jp * q.i_prim + ip];
                     if cceij > eijcutoff {
                         continue;
                     }
-                    let wj = aj / aij;
-                    let rij = [
-                        q.ri[0] + wj * (q.rj[0] - q.ri[0]),
-                        q.ri[1] + wj * (q.rj[1] - q.ri[1]),
-                        q.ri[2] + wj * (q.rj[2] - q.ri[2]),
-                    ];
-                    let fac = fac1j * env[q.pci + ip] * (-eij_val).exp() * ekl;
+                    let rij = [rx, ry, rz];
+                    let fac = fac1j * env[q.pci + ip] * eij * ekl;
 
                     let (a0, fac1, rijrkl) = prim_prep(q, aij, akl, fac, rij, rkl, &mut u, &mut w);
 
