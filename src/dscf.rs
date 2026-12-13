@@ -23,6 +23,7 @@ fn arena_bytes(v: &mut [f64]) -> &mut [std::mem::MaybeUninit<u8>] {
 // marking it Const would silently drop that path. Callers must zero the shadow
 // (`dcache`) before each reverse; the driver loops below do.
 #[autodiff_reverse(dovlp, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
+#[autodiff_forward(fovlp, Dual, Const, Const, Const, Const, Dual, Dual)]
 pub fn ovlp(
     out: &mut [f64],
     shls: &mut [i32],
@@ -124,69 +125,144 @@ pub fn two_ad(
     crate::eri::eri_cart(out, shls, atm, bas, &env);
 }
 
+/// How `dS_uncontracted_with` differentiates a shell pair's block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairMode {
+    /// one reverse pass per integral of the block
+    Reverse,
+    /// one forward pass per exponent/coefficient of the two shells
+    Forward,
+    /// whichever needs less work for the pair
+    Auto,
+}
+
+// Measured cost of one reverse pass of `ovlp` in units of one forward pass
+// (s and p shells, 3 to 20 primitives: 9.5 to 12).
+const REV_PASS_COST: usize = 10;
+
+/// d(overlap integral)/d(env2) for every integral: dS[(nu*n + mu)*nenv2 + l].
 pub fn dS_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec<f64> {
-    let (_, nbas) = nmol(atm, bas);
+    dS_uncontracted_with(PairMode::Auto, atm, bas, env)
+}
+
+// Every element of a shell pair's block is wanted, and the block depends only
+// on the exponents and coefficients of its two shells. Reverse costs one pass
+// per integral, forward one pass per such parameter, so neither wins always:
+// forward for p and higher shells, reverse for s shells with long contractions.
+pub fn dS_uncontracted_with(
+    mode: PairMode,
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env: &mut [f64],
+) -> Vec<f64> {
+    let (natm, nbas) = nmol(atm, bas);
     let nshells = angl(bas, 0);
-
     let (s1, s2) = split(bas);
-
     let mut env1: Vec<f64> = env[0..s1].to_vec();
     let mut env2: Vec<f64> = env[s1..s2].to_vec();
+    let nenv2 = env2.len();
 
-    let mut dS = vec![0.0; nshells * nshells * env2.len()];
-
-    let mut buf;
-    let mut dbuf;
-    let mut denv;
-    let mut shls = vec![0; 4];
+    let mut dS = vec![0.0; nshells * nshells * nenv2];
 
     let mut envc: Vec<f64> = combine(&env1, &env2);
-    let (natm, _) = nmol(atm, bas);
-    let csize = int1e_cache_size_max(
-        Int1eOp::Ovlp,
-        atm,
-        natm as i32,
-        bas,
-        nbas as i32,
-        &mut envc,
-    );
+    let csize =
+        int1e_cache_size_max(Int1eOp::Ovlp, atm, natm as i32, bas, nbas as i32, &mut envc);
     let mut cache = vec![0.0; csize];
     let mut dcache = vec![0.0; csize];
+    let mut denv = vec![0.0; nenv2];
+    let mut shls = vec![0; 4];
 
-    let mut mu;
-    let mut nu;
+    // env2 indices of the exponents and coefficients of each shell
+    let params: Vec<Vec<usize>> = (0..nbas)
+        .map(|sh| {
+            let nprim = bas[8 * sh + 2] as usize;
+            let nctr = bas[8 * sh + 3] as usize;
+            let pa = bas[8 * sh + 5] as usize;
+            let pc = bas[8 * sh + 6] as usize;
+            (pa..pa + nprim)
+                .chain(pc..pc + nprim * nctr)
+                .filter(|t| *t >= s1 && *t < s2)
+                .map(|t| t - s1)
+                .collect()
+        })
+        .collect();
 
-    mu = 0;
+    let mut mu = 0;
     for i in 0..nbas {
         shls[0] = i as i32;
         let di = CINTcgto_cart(i, bas) as usize;
-        nu = 0;
+        let mut nu = 0;
         for j in 0..nbas {
             shls[1] = j as i32;
             let dj = CINTcgto_cart(j, bas) as usize;
+            let mut buf = vec![0.0; di * dj];
+            let mut dbuf = vec![0.0; di * dj];
 
-            buf = vec![0.0; di * dj];
-            dbuf = vec![0.0; di * dj];
+            let mut ls: Vec<usize> = params[i].iter().chain(&params[j]).copied().collect();
+            ls.sort_unstable();
+            ls.dedup();
 
-            let mut c: usize = 0;
-            for nuj in nu..(nu + dj) {
-                for mui in mu..(mu + di) {
-                    dbuf[c] = 1.0;
+            let forward = match mode {
+                PairMode::Forward => true,
+                PairMode::Reverse => false,
+                PairMode::Auto => ls.len() <= REV_PASS_COST * di * dj,
+            };
 
-                    denv = vec![0.0; env2.len()];
+            if forward {
+                for &l in &ls {
+                    buf.fill(0.0);
+                    dbuf.fill(0.0);
                     dcache.fill(0.0);
-                    dovlp(
-                        &mut buf, &mut dbuf, &mut shls, atm, bas, &mut env1, &mut env2, &mut denv,
-                        arena_bytes(&mut cache), arena_bytes(&mut dcache),
+                    denv[l] = 1.0;
+                    fovlp(
+                        &mut buf,
+                        &mut dbuf,
+                        &mut shls,
+                        atm,
+                        bas,
+                        &mut env1,
+                        &mut env2,
+                        &mut denv,
+                        arena_bytes(&mut cache),
+                        arena_bytes(&mut dcache),
                     );
-                    for l in 0..env2.len() {
-                        dS[(nuj * nshells + mui) * env2.len() + l] = denv[l];
-                        // dS[l * nshells * nshells + nuj * nshells + mui] = denv[l];
+                    denv[l] = 0.0;
+                    let mut c = 0;
+                    for nuj in nu..(nu + dj) {
+                        for mui in mu..(mu + di) {
+                            dS[(nuj * nshells + mui) * nenv2 + l] = dbuf[c];
+                            c += 1;
+                        }
                     }
-
-                    dbuf[c] = 0.0;
-                    c += 1;
                 }
+            } else {
+                let mut c = 0;
+                for nuj in nu..(nu + dj) {
+                    for mui in mu..(mu + di) {
+                        buf.fill(0.0);
+                        dbuf[c] = 1.0;
+                        denv.fill(0.0);
+                        dcache.fill(0.0);
+                        dovlp(
+                            &mut buf,
+                            &mut dbuf,
+                            &mut shls,
+                            atm,
+                            bas,
+                            &mut env1,
+                            &mut env2,
+                            &mut denv,
+                            arena_bytes(&mut cache),
+                            arena_bytes(&mut dcache),
+                        );
+                        for &l in &ls {
+                            dS[(nuj * nshells + mui) * nenv2 + l] = denv[l];
+                        }
+                        dbuf[c] = 0.0;
+                        c += 1;
+                    }
+                }
+                denv.fill(0.0);
             }
             nu += dj;
         }
