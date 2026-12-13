@@ -115,28 +115,34 @@ pub unsafe fn CINTg1e_index_xyz(idx: *mut i32, envs: *mut CINTEnvVars) {
     let mut ofjy: i32 = 0;
     let mut ofz: i32 = 0;
     let mut ofjz: i32 = 0;
-    let mut i_nx: [i32; 136] = [0; 136];
-    let mut i_ny: [i32; 136] = [0; 136];
-    let mut i_nz: [i32; 136] = [0; 136];
-    let mut j_nx: [i32; 136] = [0; 136];
-    let mut j_ny: [i32; 136] = [0; 136];
-    let mut j_nz: [i32; 136] = [0; 136];
-    CINTcart_comp(i_nx.as_mut_ptr(), i_ny.as_mut_ptr(), i_nz.as_mut_ptr(), i_l);
-    CINTcart_comp(j_nx.as_mut_ptr(), j_ny.as_mut_ptr(), j_nz.as_mut_ptr(), j_l);
+    // 6 x 136 i32 = 3264 B of dead memset per shell pair; CINTcart_comp writes
+    // the first nf entries and only those are read (j < nfj, i < nfi). See the
+    // note in CINTg2e_index_xyz.
+    let mut store: [std::mem::MaybeUninit<i32>; 136 * 6] =
+        [const { std::mem::MaybeUninit::uninit() }; 136 * 6];
+    let base: *mut i32 = store.as_mut_ptr() as *mut i32;
+    let i_nx: *mut i32 = base;
+    let i_ny: *mut i32 = base.add(136);
+    let i_nz: *mut i32 = base.add(136 * 2);
+    let j_nx: *mut i32 = base.add(136 * 3);
+    let j_ny: *mut i32 = base.add(136 * 4);
+    let j_nz: *mut i32 = base.add(136 * 5);
+    CINTcart_comp(i_nx, i_ny, i_nz, i_l);
+    CINTcart_comp(j_nx, j_ny, j_nz, j_l);
     ofx = 0_i32;
     ofy = (*envs).g_size;
     ofz = (*envs).g_size * 2_i32;
     n = 0_i32;
     j = 0_i32;
     while j < nfj {
-        ofjx = ofx + dj * j_nx[j as usize];
-        ofjy = ofy + dj * j_ny[j as usize];
-        ofjz = ofz + dj * j_nz[j as usize];
+        ofjx = ofx + dj * *j_nx.offset(j as isize);
+        ofjy = ofy + dj * *j_ny.offset(j as isize);
+        ofjz = ofz + dj * *j_nz.offset(j as isize);
         i = 0_i32;
         while i < nfi {
-            *idx.offset(n as isize) = ofjx + di * i_nx[i as usize];
-            *idx.offset((n + 1_i32) as isize) = ofjy + di * i_ny[i as usize];
-            *idx.offset((n + 2_i32) as isize) = ofjz + di * i_nz[i as usize];
+            *idx.offset(n as isize) = ofjx + di * *i_nx.offset(i as isize);
+            *idx.offset((n + 1_i32) as isize) = ofjy + di * *i_ny.offset(i as isize);
+            *idx.offset((n + 2_i32) as isize) = ofjz + di * *i_nz.offset(i as isize);
             n += 3_i32;
             i += 1;
             i;
@@ -145,7 +151,9 @@ pub unsafe fn CINTg1e_index_xyz(idx: *mut i32, envs: *mut CINTEnvVars) {
         j;
     }
 }
-pub unsafe fn CINTg1e_ovlp(g: *mut f64, envs: *mut CINTEnvVars) -> i32 {
+// See the note on CINTg1e_nuc for why `g` is a slice.
+pub unsafe fn CINTg1e_ovlp(g: &mut [f64], envs: *mut CINTEnvVars) -> i32 {
+    let g: *mut f64 = g.as_mut_ptr();
     let gx: *mut f64 = g;
     let gy: *mut f64 = g.offset((*envs).g_size as isize);
     let gz: *mut f64 = g.offset(((*envs).g_size * 2_i32) as isize);
@@ -238,7 +246,14 @@ pub unsafe fn CINTnuc_mod(aij: f64, nuc_id: i32, atm: *mut i32, env: *mut f64) -
         1_f64
     }
 }
-pub unsafe fn CINTg1e_nuc(g: *mut f64, envs: *mut CINTEnvVars, nuc_id: i32) -> i32 {
+// `g` is taken as &mut [f64] rather than *mut f64 purely for the aliasing
+// information: rustc marks the slice's data pointer `noalias`, which tells LLVM
+// that stores into the g-buffer cannot clobber the reads of env/atm/envs made
+// through the pointers held in CINTEnvVars. The body still works through a raw
+// pointer derived from it -- a pointer based on a noalias parameter inherits the
+// guarantee, so no index arithmetic has to change.
+pub unsafe fn CINTg1e_nuc(g: &mut [f64], envs: *mut CINTEnvVars, nuc_id: i32) -> i32 {
+    let g: *mut f64 = g.as_mut_ptr();
     let nrys_roots: i32 = (*envs).nrys_roots;
     let atm: *mut i32 = (*envs).atm;
     let env: *mut f64 = (*envs).env;

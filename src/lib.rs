@@ -16,6 +16,9 @@ pub mod cint2e;
 pub mod cint_bas;
 pub mod eigh;
 pub mod eri;
+// Shape-specialized variant of `eri`; see the cargo feature `eri-shape-spec`.
+#[cfg(feature = "eri-shape-spec")]
+pub mod eri_spec;
 pub mod fblas;
 pub mod find_roots;
 pub mod fmt;

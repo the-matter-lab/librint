@@ -364,16 +364,21 @@ unsafe fn make_g1e_gout(
     int1e_type: i32,
 ) {
     let mut ia: i32 = 0;
+    // g-buffer length, as allocated by CINT1e_loop. The CINTg1e_* kernels take
+    // it as a slice so their store-to-g does not have to be assumed to alias the
+    // env/atm reads; the borrow is created per call and dies at the call, so the
+    // raw `g` stays usable for the f_gout calls in between.
+    let leng = ((*envs).g_size * 3_i32 * ((1_i32 << (*envs).gbits) + 1_i32)) as usize;
     match int1e_type {
         0 => {
-            CINTg1e_ovlp(g, envs);
+            CINTg1e_ovlp(std::slice::from_raw_parts_mut(g, leng), envs);
             (*envs)
                 .f_gout
                 .expect("f_gout not set")
                 .call(gout, g, idx, envs, empty);
         }
         1 => {
-            CINTg1e_nuc(g, envs, -1_i32);
+            CINTg1e_nuc(std::slice::from_raw_parts_mut(g, leng), envs, -1_i32);
             (*envs)
                 .f_gout
                 .expect("f_gout not set")
@@ -382,7 +387,7 @@ unsafe fn make_g1e_gout(
         2 => {
             ia = 0_i32;
             while ia < (*envs).natm {
-                CINTg1e_nuc(g, envs, ia);
+                CINTg1e_nuc(std::slice::from_raw_parts_mut(g, leng), envs, ia);
                 (*envs).f_gout.expect("f_gout not set").call(
                     gout,
                     g,
@@ -998,6 +1003,140 @@ pub fn cint1e_nuc_cart(
         )
     }
 }
+// Cache-taking variants of the wrappers above.
+//
+// The plain wrappers pass a null cache, which makes CINT1e_drv malloc + free a
+// scratch arena on every shell pair. That is minor in the primal (~0.4% of
+// runtime) but dominates the Enzyme reverse: the allocation sits *inside* the
+// differentiated region, so Enzyme also shadow-allocates and zeroes it, and the
+// resulting malloc/free churn measured 53% of the benzene/STO-3G `nuc` reverse
+// (perf: _int_malloc 19.9%, malloc_consolidate 7.2%, _int_free 7.4%, ...).
+// A caller running the reverse over many shell pairs should size a buffer once
+// with `int1e_cache_size_query` and reuse it for every pair.
+//
+// `cache` must hold at least `int1e_cache_size_query(..)` f64 for the same op
+// and shell pair; the drv writes its gctr accumulator at the front of it.
+pub fn cint1e_ovlp_cart_cached(
+    out: &mut [f64],
+    shls: &mut [i32],
+    atm: &mut [i32],
+    natm: i32,
+    bas: &mut [i32],
+    nbas: i32,
+    env: &mut [f64],
+    opt: *mut CINTOpt,
+    cache: &mut [f64],
+) -> i32 {
+    unsafe {
+        int1e_ovlp_cart(
+            out.as_mut_ptr(),
+            std::ptr::null_mut::<i32>(),
+            shls.as_mut_ptr(),
+            atm.as_mut_ptr(),
+            natm,
+            bas.as_mut_ptr(),
+            nbas,
+            env.as_mut_ptr(),
+            opt,
+            cache.as_mut_ptr(),
+        )
+    }
+}
+
+pub fn cint1e_nuc_cart_cached(
+    out: &mut [f64],
+    shls: &mut [i32],
+    atm: &mut [i32],
+    natm: i32,
+    bas: &mut [i32],
+    nbas: i32,
+    env: &mut [f64],
+    opt: *mut CINTOpt,
+    cache: &mut [f64],
+) -> i32 {
+    unsafe {
+        int1e_nuc_cart(
+            out.as_mut_ptr(),
+            std::ptr::null_mut::<i32>(),
+            shls.as_mut_ptr(),
+            atm.as_mut_ptr(),
+            natm,
+            bas.as_mut_ptr(),
+            nbas,
+            env.as_mut_ptr(),
+            opt,
+            cache.as_mut_ptr(),
+        )
+    }
+}
+
+// Which 1e operator to size the scratch arena for; the ng/ncomp differences
+// between them change the required size.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Int1eOp {
+    Ovlp,
+    Kin,
+    Nuc,
+}
+
+// Scratch-arena size (in f64) that CINT1e_drv wants for this op and shell pair.
+// Uses libcint's own query path: a null `out` makes the drv return
+// int1e_cache_size(envs) instead of computing anything.
+pub fn int1e_cache_size_query(
+    op: Int1eOp,
+    shls: &mut [i32],
+    atm: &mut [i32],
+    natm: i32,
+    bas: &mut [i32],
+    nbas: i32,
+    env: &mut [f64],
+) -> i32 {
+    unsafe {
+        let f = match op {
+            Int1eOp::Ovlp => int1e_ovlp_cart,
+            Int1eOp::Kin => crate::intor1::int1e_kin_cart,
+            Int1eOp::Nuc => int1e_nuc_cart,
+        };
+        f(
+            std::ptr::null_mut::<f64>(),
+            std::ptr::null_mut::<i32>(),
+            shls.as_mut_ptr(),
+            atm.as_mut_ptr(),
+            natm,
+            bas.as_mut_ptr(),
+            nbas,
+            env.as_mut_ptr(),
+            std::ptr::null_mut::<CINTOpt>(),
+            std::ptr::null_mut::<f64>(),
+        )
+    }
+}
+
+// Largest scratch arena any shell pair of this basis needs, so a driver can
+// allocate once outside its loop.
+pub fn int1e_cache_size_max(
+    op: Int1eOp,
+    atm: &mut [i32],
+    natm: i32,
+    bas: &mut [i32],
+    nbas: i32,
+    env: &mut [f64],
+) -> usize {
+    let mut shls = [0i32; 4];
+    let mut m = 0i32;
+    for i in 0..nbas {
+        for j in 0..nbas {
+            shls[0] = i;
+            shls[1] = j;
+            let s = int1e_cache_size_query(op, &mut shls, atm, natm, bas, nbas, env);
+            if s > m {
+                m = s;
+            }
+        }
+    }
+    m as usize
+}
+
 pub fn cint1e_nuc_sph(
     out: &mut [f64],
     shls: &mut [i32],

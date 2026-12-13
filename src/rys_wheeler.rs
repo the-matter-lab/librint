@@ -3295,6 +3295,10 @@ unsafe fn wheeler_recursion(
         i;
     }
 }
+// Do NOT mark these #[inline(never)] -- see the note on segment_solve in
+// rys_roots.rs. Their [f64; 1088] (8704-byte) stack arrays do get heapified by
+// Enzyme, but forcing them out of line measured dRg 6.14s -> 10.00s (+63%),
+// because inlining is what lets LLVM delete these high-nroots branches as dead.
 unsafe fn rys_wheeler_partial(
     n: i32,
     alpha: *mut f64,

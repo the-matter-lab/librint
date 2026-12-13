@@ -3012,6 +3012,19 @@ static mut POLY_LARGEX_WW: [f64; 496] = [
     7.252_608_539_161_956e-42_f64,
     2.802_570_929_318_941e-47_f64,
 ];
+// Do NOT mark this or the Schmidt/Jacobi/Wheeler helpers #[inline(never)].
+//
+// It looks like it should help: they hold large fixed stack arrays for the
+// high-nroots path ([f64; 1056] and [f64; 1088], 8448 and 8704 bytes), Enzyme
+// heapifies stack allocations that must survive into the reverse pass (the IR
+// shows "malloc(i64 8704), !enzyme_fromstack"), and keeping them out of the hot
+// CINTrys_roots frame ought to stop a malloc+free on every rys-roots call.
+// Measured: it makes things much WORSE -- dRg 6.14s -> 10.00s (+63%) and
+// dHcoreg +100% on benzene/STO-3G. Inlining is what lets LLVM prove these
+// branches dead for the actual nroots and delete them (allocas included);
+// out-of-line they survive as real calls that Enzyme has to differentiate.
+// The 8704-byte heapifications in the PrintPerf log are static decisions for
+// code paths that nroots <= 5 never executes.
 unsafe fn segment_solve(
     n: i32,
     x: f64,
@@ -3032,6 +3045,35 @@ unsafe fn segment_solve(
         error = CINTlrys_schmidt(n, x, lower, u, w);
     }
     error
+}
+// CINTrys_roots restricted to nroots <= 5, for the AD path. Inlined into the
+// caller so the only out-of-line call Enzyme has to tape is one rys_rootN,
+// instead of the rys_roots_ad -> CINTrys_roots -> rys_rootN chain (one heap
+// tape per level per primitive quartet).
+#[inline(always)]
+pub unsafe fn CINTrys_roots_low(nroots: i32, x: f64, u: *mut f64, w: *mut f64) {
+    let off = (nroots * (nroots - 1) / 2) as usize;
+    if x <= 3e-7f64 {
+        for i in 0..nroots as usize {
+            *u.add(i) = POLY_SMALLX_R0[off + i] + POLY_SMALLX_R1[off + i] * x;
+            *w.add(i) = POLY_SMALLX_W0[off + i] + POLY_SMALLX_W1[off + i] * x;
+        }
+    } else if x >= (35 + nroots * 5) as f64 {
+        let t: f64 = sqrt(0.785_398_163_397_448_3_f64 / x);
+        for i in 0..nroots as usize {
+            let rt = POLY_LARGEX_RT[off + i];
+            *u.add(i) = rt / (x - rt);
+            *w.add(i) = POLY_LARGEX_WW[off + i] * t;
+        }
+    } else {
+        match nroots {
+            1 => rys_root1(x, u, w),
+            2 => rys_root2(x, u, w),
+            3 => rys_root3(x, u, w),
+            4 => rys_root4(x, u, w),
+            _ => rys_root5(x, u, w),
+        };
+    }
 }
 pub unsafe fn CINTrys_roots(nroots: i32, x: f64, u: *mut f64, w: *mut f64) {
     if x <= 3e-7f64 {

@@ -15,7 +15,22 @@ const NRMAX: usize = 2 * LMAX + 1; // 9 roots for an all-g quartet
                                    // the nroots factor. That both shrinks it (l=3: 784 vs 5488) and keeps l=4
                                    // (25*81 = 2025) under the ~5k-double reverse-region alloca ceiling that makes
                                    // Enzyme's pass SIGSEGV -- the all-roots l=4 buffer would have been 18225.
-pub const GSIZE_MAX: usize = (LMAX + 1) * (LMAX + 1) * (2 * LMAX + 1) * (2 * LMAX + 1);
+// Largest g-buffer a quartet whose shells are all at momentum `l` can need,
+// i.e. max of dj*(nmax+1) = (li+1)*(lk+1)*(mmax+1)*(nmax+1) over li,lj,lk,ll <= l
+// (each factor is monotone in its l, so the max is at li==lj==lk==ll==l).
+const fn gsize_tier(l: usize) -> usize {
+    (l + 1) * (l + 1) * (2 * l + 1) * (2 * l + 1)
+}
+pub const GSIZE_MAX: usize = gsize_tier(LMAX);
+// The kernels are monomorphized per tier and dispatched on the quartet's actual
+// momentum, so an (sp|sp) quartet runs in 36 doubles instead of the 2025 an
+// all-g quartet needs. This is worth far more in reverse mode than in the
+// primal: Enzyme caches the whole g-buffer alloca per primitive quartet per
+// root, so an oversized buffer becomes megabytes of malloc/free churn per shell
+// quartet (measured: ~36% of the benzene/STO-3G 2e reverse was glibc malloc).
+const GSIZE_T1: usize = gsize_tier(1); // 36   s,p
+const GSIZE_T2: usize = gsize_tier(2); // 225  d
+const GSIZE_T3: usize = gsize_tier(3); // 784  f
 
 fn common_fac_sp(l: i32) -> f64 {
     match l {
@@ -260,10 +275,10 @@ fn prim_prep(
 // accumulates each root's gout product.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn prim_g_root(
-    gx: &mut [f64; GSIZE_MAX],
-    gy: &mut [f64; GSIZE_MAX],
-    gz: &mut [f64; GSIZE_MAX],
+fn prim_g_root<const G: usize>(
+    gx: &mut [f64; G],
+    gy: &mut [f64; G],
+    gz: &mut [f64; G],
     q: &QuartetCtx,
     aij: f64,
     akl: f64,
@@ -376,7 +391,11 @@ fn prim_g_root(
             // to i, from l to k).
             let rx = -q.rirj[ax];
             for i in 1..q.li + 1 {
-                for j in 0..nmax - i + 1 {
+                // rectangular on purpose (the exact bound is nmax - i + 1): a
+                // bound that depends on `i` makes Enzyme allocate its caches
+                // once per `i` iteration. The extra entries for i >= 2 are
+                // never read by the contraction.
+                for j in 0..nmax {
                     for l in 0..mmax + 1 {
                         let p = j * dj + l * dl + i * di;
                         gax[p] = rx * gax[p - di] + gax[p - di + dj];
@@ -386,7 +405,8 @@ fn prim_g_root(
             let rx = -q.rkrl[ax];
             for j in 0..q.lj + 1 {
                 for k in 1..q.lk + 1 {
-                    for l in 0..mmax - k + 1 {
+                    // rectangular, as above (exact bound: mmax - k + 1)
+                    for l in 0..mmax {
                         let p = j * dj + l * dl + k * dk;
                         for n in p..p + dk {
                             gax[n] = rx * gax[n - dk] + gax[n - dk + dl];
@@ -408,29 +428,69 @@ fn prim_g_root(
 // stack allocas (the LMAX=3 gout).
 pub fn eri_cart(out: &mut [f64], shls: &[i32], atm: &[i32], bas: &[i32], env: &[f64]) {
     let q = quartet_ctx(shls, atm, bas, env);
-    if q.nctri == 1 && q.nctrj == 1 && q.nctrk == 1 && q.nctrl == 1 {
-        eri_cart_seg(out, &q, env);
-    } else {
-        eri_cart_gc(out, &q, env);
+    let seg = q.nctri == 1 && q.nctrj == 1 && q.nctrk == 1 && q.nctrl == 1;
+    // pick the smallest monomorphization whose g-buffer holds this quartet
+    let need = q.dj * (q.nmax + 1);
+    match (seg, need) {
+        (true, n) if n <= GSIZE_T1 => eri_cart_seg::<GSIZE_T1>(out, &q, env),
+        (true, n) if n <= GSIZE_T2 => eri_cart_seg::<GSIZE_T2>(out, &q, env),
+        (true, n) if n <= GSIZE_T3 => eri_cart_seg::<GSIZE_T3>(out, &q, env),
+        (true, _) => eri_cart_seg::<GSIZE_MAX>(out, &q, env),
+        (false, n) if n <= GSIZE_T1 => eri_cart_gc::<GSIZE_T1>(out, &q, env),
+        (false, n) if n <= GSIZE_T2 => eri_cart_gc::<GSIZE_T2>(out, &q, env),
+        (false, n) if n <= GSIZE_T3 => eri_cart_gc::<GSIZE_T3>(out, &q, env),
+        (false, _) => eri_cart_gc::<GSIZE_MAX>(out, &q, env),
     }
 }
 
 // Segmented path (all nctr == 1): the single coefficient per primitive is
 // folded into the prefactor and the gout contraction accumulates straight
 // into `out`.
-fn eri_cart_seg(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
+fn eri_cart_seg<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let (nfi, nfj, nfk, nfl) = (q.nfi, q.nfj, q.nfk, q.nfl);
     let (di, dk, dl, dj) = (q.di, q.dk, q.dl, q.dj);
     let nroots = q.nroots;
 
-    let mut gx = [0.0f64; GSIZE_MAX];
-    let mut gy = [0.0f64; GSIZE_MAX];
-    let mut gz = [0.0f64; GSIZE_MAX];
+    assert!(q.dj * (q.nmax + 1) <= G);
+    // NOTE: hoisted out of the root loop deliberately. Declaring these inside
+    // the loop instead (so Enzyme could rematerialise them rather than tape a
+    // copy per (primitive, root) iteration) was measured 7 percent SLOWER on
+    // dRg -- the extra per-root zeroing costs more than the taping it saves.
+    let mut gx = [0.0f64; G];
+    let mut gy = [0.0f64; G];
+    let mut gz = [0.0f64; G];
+    // hoisted like the g-buffers: a loop-local array that the reverse needs
+    // is heap-allocated by Enzyme once per primitive quartet
+    let mut u = [0.0f64; NRMAX];
+    let mut w = [0.0f64; NRMAX];
 
     let (i_nx, i_ny, i_nz) = cart_comp(q.li);
     let (j_nx, j_ny, j_nz) = cart_comp(q.lj);
     let (k_nx, k_ny, k_nz) = cart_comp(q.lk);
     let (l_nx, l_ny, l_nz) = cart_comp(q.ll);
+
+    // bra primitive-pair data, once per quartet instead of once per ket
+    // primitive pair (CINTset_pairdata): [aij, cceij, exp(-eij), rij]
+    let mut pair_ij = vec![[0.0f64; 6]; q.j_prim * q.i_prim];
+    for jp in 0..q.j_prim {
+        let aj = env[q.paj + jp];
+        let log_maxcj = env[q.pcj + jp].abs().ln();
+        for ip in 0..q.i_prim {
+            let ai = env[q.pai + ip];
+            let aij = ai + aj;
+            let eij_val = q.rr_ij * ai * aj / aij;
+            let cceij = eij_val - q.log_rr_ij - env[q.pci + ip].abs().ln() - log_maxcj;
+            let wj = aj / aij;
+            pair_ij[jp * q.i_prim + ip] = [
+                aij,
+                cceij,
+                (-eij_val).exp(),
+                q.ri[0] + wj * (q.rj[0] - q.ri[0]),
+                q.ri[1] + wj * (q.rj[1] - q.ri[1]),
+                q.ri[2] + wj * (q.rj[2] - q.ri[2]),
+            ];
+        }
+    }
 
     for lp in 0..q.l_prim {
         let al = env[q.pal + lp];
@@ -441,6 +501,13 @@ fn eri_cart_seg(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
             let akl = ak + al;
             let ekl_val = q.rr_kl * ak * al / akl;
             let ccekl = ekl_val - q.log_rr_kl - env[q.pck + kp].abs().ln() - log_maxcl;
+            // NOTE: `continue` here (and for cceij below), not a multiplicative
+            // mask. Masking makes the primitive loop nest straight-line and is
+            // exactly bit-identical (a masked primitive gets fac == 0, so a
+            // g-buffer of zeros, so it adds +0.0), but it was measured SLOWER:
+            // primal 0.300s -> 0.338s and the 2e reverse 6.08s -> 6.56s. The
+            // data-dependent control flow is not what makes Enzyme's reverse
+            // allocate; removing it only adds primitive work.
             if ccekl > q.expcutoff {
                 continue;
             }
@@ -453,32 +520,25 @@ fn eri_cart_seg(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
             let ekl = (-ekl_val).exp();
             let fac1k = fac1l * env[q.pck + kp];
             for jp in 0..q.j_prim {
-                let aj = env[q.paj + jp];
                 let fac1j = fac1k * env[q.pcj + jp];
-                let log_maxcj = env[q.pcj + jp].abs().ln();
                 for ip in 0..q.i_prim {
-                    let ai = env[q.pai + ip];
-                    let aij = ai + aj;
-                    let eij_val = q.rr_ij * ai * aj / aij;
-                    let cceij = eij_val - q.log_rr_ij - env[q.pci + ip].abs().ln() - log_maxcj;
+                    let [aij, cceij, eij, rx, ry, rz] = pair_ij[jp * q.i_prim + ip];
                     if cceij > eijcutoff {
                         continue;
                     }
-                    let wj = aj / aij;
-                    let rij = [
-                        q.ri[0] + wj * (q.rj[0] - q.ri[0]),
-                        q.ri[1] + wj * (q.rj[1] - q.ri[1]),
-                        q.ri[2] + wj * (q.rj[2] - q.ri[2]),
-                    ];
-                    let fac = fac1j * env[q.pci + ip] * (-eij_val).exp() * ekl;
+                    let rij = [rx, ry, rz];
+                    let fac = fac1j * env[q.pci + ip] * eij * ekl;
 
-                    let mut u = [0.0f64; NRMAX];
-                    let mut w = [0.0f64; NRMAX];
                     let (a0, fac1, rijrkl) = prim_prep(q, aij, akl, fac, rij, rkl, &mut u, &mut w);
 
                     // one rys root at a time: fill the per-root g-buffers, then
                     // accumulate this root's gout product straight into out
                     // (summing over roots via the += is the CINTgout2e root sum)
+                    if q.nmax == 0 && q.mmax == 0 {
+                        // (ss|ss): one root, gx = gy = 1, gz = w * fac1
+                        out[0] += w[0] * fac1;
+                        continue;
+                    }
                     for r in 0..nroots {
                         prim_g_root(
                             &mut gx, &mut gy, &mut gz, q, aij, akl, a0, fac1, u[r], w[r], rij, rkl,
@@ -522,7 +582,7 @@ fn eri_cart_seg(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
 // handles (the strided-VRR-into-malloc pattern trips its TypeAnalysis, and
 // re-zeroing a live accumulator risks the shadow-memset bug, so buffers are
 // re-created per loop iteration instead).
-fn eri_cart_gc(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
+fn eri_cart_gc<const G: usize>(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let (nfi, nfj, nfk, nfl) = (q.nfi, q.nfj, q.nfk, q.nfl);
     let (nctri, nctrj, nctrk, nctrl) = (q.nctri, q.nctrj, q.nctrk, q.nctrl);
     let (di, dk, dl, dj) = (q.di, q.dk, q.dl, q.dj);
@@ -535,9 +595,10 @@ fn eri_cart_gc(out: &mut [f64], q: &QuartetCtx, env: &[f64]) {
     let nl = nfl * nctrl;
     assert!(out.len() >= ni * nj * nk * nl);
 
-    let mut gx = [0.0f64; GSIZE_MAX];
-    let mut gy = [0.0f64; GSIZE_MAX];
-    let mut gz = [0.0f64; GSIZE_MAX];
+    assert!(q.dj * (q.nmax + 1) <= G);
+    let mut gx = [0.0f64; G];
+    let mut gy = [0.0f64; G];
+    let mut gz = [0.0f64; G];
 
     let (i_nx, i_ny, i_nz) = cart_comp(q.li);
     let (j_nx, j_ny, j_nz) = cart_comp(q.lj);

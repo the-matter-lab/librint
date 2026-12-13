@@ -219,22 +219,30 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
     let mut ofz: i32 = 0;
     let mut ofkz: i32 = 0;
     let mut oflz: i32 = 0;
-    let mut i_nx: [i32; 136] = [0; 136];
-    let mut i_ny: [i32; 136] = [0; 136];
-    let mut i_nz: [i32; 136] = [0; 136];
-    let mut j_nx: [i32; 136] = [0; 136];
-    let mut j_ny: [i32; 136] = [0; 136];
-    let mut j_nz: [i32; 136] = [0; 136];
-    let mut k_nx: [i32; 136] = [0; 136];
-    let mut k_ny: [i32; 136] = [0; 136];
-    let mut k_nz: [i32; 136] = [0; 136];
-    let mut l_nx: [i32; 136] = [0; 136];
-    let mut l_ny: [i32; 136] = [0; 136];
-    let mut l_nz: [i32; 136] = [0; 136];
-    CINTcart_comp(i_nx.as_mut_ptr(), i_ny.as_mut_ptr(), i_nz.as_mut_ptr(), i_l);
-    CINTcart_comp(j_nx.as_mut_ptr(), j_ny.as_mut_ptr(), j_nz.as_mut_ptr(), j_l);
-    CINTcart_comp(k_nx.as_mut_ptr(), k_ny.as_mut_ptr(), k_nz.as_mut_ptr(), k_l);
-    CINTcart_comp(l_nx.as_mut_ptr(), l_ny.as_mut_ptr(), l_nz.as_mut_ptr(), l_l);
+    // 12 x 136 i32 = 6528 B of memset per shell quartet, all of it dead:
+    // CINTcart_comp writes the first nf entries of each triple and only those
+    // are read below (j < nfj, l < nfl, k < nfk, i < nfi). Upstream libcint
+    // declares these uninitialised; the zero-init is a c2rust artifact. Same
+    // pattern as the u/bc fix in CINTg0_2e.
+    let mut store: [std::mem::MaybeUninit<i32>; 136 * 12] =
+        [const { std::mem::MaybeUninit::uninit() }; 136 * 12];
+    let base: *mut i32 = store.as_mut_ptr() as *mut i32;
+    let i_nx: *mut i32 = base;
+    let i_ny: *mut i32 = base.add(136);
+    let i_nz: *mut i32 = base.add(136 * 2);
+    let j_nx: *mut i32 = base.add(136 * 3);
+    let j_ny: *mut i32 = base.add(136 * 4);
+    let j_nz: *mut i32 = base.add(136 * 5);
+    let k_nx: *mut i32 = base.add(136 * 6);
+    let k_ny: *mut i32 = base.add(136 * 7);
+    let k_nz: *mut i32 = base.add(136 * 8);
+    let l_nx: *mut i32 = base.add(136 * 9);
+    let l_ny: *mut i32 = base.add(136 * 10);
+    let l_nz: *mut i32 = base.add(136 * 11);
+    CINTcart_comp(i_nx, i_ny, i_nz, i_l);
+    CINTcart_comp(j_nx, j_ny, j_nz, j_l);
+    CINTcart_comp(k_nx, k_ny, k_nz, k_l);
+    CINTcart_comp(l_nx, l_ny, l_nz, l_l);
     ofx = 0_i32;
     ofy = (*envs).g_size;
     ofz = (*envs).g_size * 2_i32;
@@ -243,14 +251,14 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
     while j < nfj {
         l = 0_i32;
         while l < nfl {
-            oflx = ofx + dj * j_nx[j as usize] + dl * l_nx[l as usize];
-            ofly = ofy + dj * j_ny[j as usize] + dl * l_ny[l as usize];
-            oflz = ofz + dj * j_nz[j as usize] + dl * l_nz[l as usize];
+            oflx = ofx + dj * *j_nx.offset(j as isize) + dl * *l_nx.offset(l as isize);
+            ofly = ofy + dj * *j_ny.offset(j as isize) + dl * *l_ny.offset(l as isize);
+            oflz = ofz + dj * *j_nz.offset(j as isize) + dl * *l_nz.offset(l as isize);
             k = 0_i32;
             while k < nfk {
-                ofkx = oflx + dk * k_nx[k as usize];
-                ofky = ofly + dk * k_ny[k as usize];
-                ofkz = oflz + dk * k_nz[k as usize];
+                ofkx = oflx + dk * *k_nx.offset(k as isize);
+                ofky = ofly + dk * *k_ny.offset(k as isize);
+                ofkz = oflz + dk * *k_nz.offset(k as isize);
                 match i_l {
                     0 => {
                         *idx.offset(n as isize) = ofkx;
@@ -294,9 +302,11 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
                     _ => {
                         i = 0_i32;
                         while i < nfi {
-                            *idx.offset(n as isize) = ofkx + di * i_nx[i as usize];
-                            *idx.offset((n + 1_i32) as isize) = ofky + di * i_ny[i as usize];
-                            *idx.offset((n + 2_i32) as isize) = ofkz + di * i_nz[i as usize];
+                            *idx.offset(n as isize) = ofkx + di * *i_nx.offset(i as isize);
+                            *idx.offset((n + 1_i32) as isize) =
+                                ofky + di * *i_ny.offset(i as isize);
+                            *idx.offset((n + 2_i32) as isize) =
+                                ofkz + di * *i_nz.offset(i as isize);
                             n += 3_i32;
                             i += 1;
                             i;
@@ -313,7 +323,13 @@ pub unsafe fn CINTg2e_index_xyz(idx: *mut i32, envs: *const CINTEnvVars) {
         j;
     }
 }
-pub unsafe fn CINTg0_2e_2d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// `g` is a slice, not a raw pointer, so its data pointer is marked noalias:
+// that is what tells LLVM the VRR/HRR stores into the g-buffer cannot clobber
+// the reads of `bc` and of the env/atm data hanging off `envs`. The body keeps
+// using a raw pointer derived from it (a pointer based on a noalias parameter
+// inherits the guarantee), so the index arithmetic is untouched.
+pub unsafe fn CINTg0_2e_2d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let nroots: i32 = (*envs).nrys_roots;
     let nmax: i32 = (*envs).li_ceil + (*envs).lj_ceil;
     let mmax: i32 = (*envs).lk_ceil + (*envs).ll_ceil;
@@ -2445,7 +2461,9 @@ unsafe fn _g0_2d4d_3000(g: *mut f64, bc: *mut Rys2eT, _envs: *mut CINTEnvVars) {
     *g.offset(23_isize) = *c0z.offset(1_isize) * *g.offset(21_isize)
         + 2_f64 * *b10.offset(1_isize) * *g.offset(19_isize);
 }
-pub unsafe fn CINTg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// See CINTg0_2e_2d for why `g` is a slice.
+pub unsafe fn CINTg0_2e_2d4d_unrolled(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let type_ijkl: i32 = (*envs).li_ceil << 6_i32
         | (*envs).lj_ceil << 4_i32
         | (*envs).lk_ceil << 2_i32
@@ -5364,7 +5382,9 @@ unsafe fn _srg0_2d4d_3000(g: *mut f64, bc: *mut Rys2eT, _envs: *mut CINTEnvVars)
     *g.offset(47_isize) = *c0z.offset(3_isize) * *g.offset(43_isize)
         + 2_f64 * *b10.offset(3_isize) * *g.offset(39_isize);
 }
-pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+// See CINTg0_2e_2d for why `g` is a slice.
+pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    let g: *mut f64 = g.as_mut_ptr();
     let type_ijkl: i32 = (*envs).li_ceil << 6_i32
         | (*envs).lj_ceil << 4_i32
         | (*envs).lk_ceil << 2_i32
@@ -5520,21 +5540,21 @@ pub unsafe fn CINTsrg0_2e_2d4d_unrolled(g: *mut f64, bc: *mut Rys2eT, envs: *mut
         (*envs).lj_ceil
     );
 }
-pub unsafe fn CINTg0_2e_lj2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_lj2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_lj2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_lj2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_kj2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_kj2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_kj2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_kj2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_ik2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_ik2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_ik2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_ik2d_4d(g.as_mut_ptr(), envs);
 }
-pub unsafe fn CINTg0_2e_il2d4d(g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
-    CINTg0_2e_2d(g, bc, envs);
-    CINTg0_il2d_4d(g, envs);
+pub unsafe fn CINTg0_2e_il2d4d(g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    CINTg0_2e_2d(&mut *g, bc, envs);
+    CINTg0_il2d_4d(g.as_mut_ptr(), envs);
 }
 pub unsafe fn CINTg0_2e(
     g: *mut f64,
@@ -5551,7 +5571,17 @@ pub unsafe fn CINTg0_2e(
     let mut a1: f64 = 0.;
     let mut fac1: f64 = 0.;
     let mut x: f64 = 0.;
-    let mut u: [f64; 32] = [0.; 32];
+    // Upstream libcint declares `double u[MXRYSROOTS]` (and `struct Rys2eT bc`
+    // below) *uninitialised*: only entries 0..nroots are ever written -- u by
+    // CINTrys_roots, bc by the irys loop -- and only those are read afterwards.
+    // The c2rust translation turned both into zero-inits, costing 256 B + 2304 B
+    // of memset on every primitive quartet. At benzene/STO-3G that is ~26% of the
+    // primal 2e runtime and 6.4% of the whole gradient (dSg -> getF ->
+    // integral2e_fock runs this path). MaybeUninit restores the C semantics; the
+    // 0..nroots entries that are read are all written first.
+    let mut u_store: [std::mem::MaybeUninit<f64>; 32] =
+        [const { std::mem::MaybeUninit::uninit() }; 32];
+    let u: *mut f64 = u_store.as_mut_ptr() as *mut f64;
     let w: *mut f64 = g.offset(((*envs).g_size * 2_i32) as isize);
     let xij_kl: f64 = *rij.offset(0_isize) - *rkl.offset(0_isize);
     let yij_kl: f64 = *rij.offset(1_isize) - *rkl.offset(1_isize);
@@ -5564,7 +5594,7 @@ pub unsafe fn CINTg0_2e(
     let omega: f64 = *((*envs).env).offset(8_isize);
     let mut theta: f64 = 0 as f64;
     if omega == 0.0f64 {
-        CINTrys_roots(nroots, x, u.as_mut_ptr(), w);
+        CINTrys_roots(nroots, x, u, w);
     } else if omega < 0.0f64 {
         theta = omega * omega / (omega * omega + a0);
         if theta * x > cutoff || theta * x > 40_f64 {
@@ -5572,14 +5602,14 @@ pub unsafe fn CINTg0_2e(
         }
         let rorder: i32 = (*envs).rys_order;
         if rorder == nroots {
-            CINTsr_rys_roots(nroots, x, (theta).sqrt(), u.as_mut_ptr(), w);
+            CINTsr_rys_roots(nroots, x, (theta).sqrt(), u, w);
         } else {
             let sqrt_theta: f64 = -(theta).sqrt();
-            CINTrys_roots(rorder, x, u.as_mut_ptr(), w);
+            CINTrys_roots(rorder, x, u, w);
             CINTrys_roots(
                 rorder,
                 theta * x,
-                u.as_mut_ptr().offset(rorder as isize),
+                u.offset(rorder as isize),
                 w.offset(rorder as isize),
             );
             if (*envs).g_size == 2_i32 {
@@ -5593,8 +5623,8 @@ pub unsafe fn CINTg0_2e(
             }
             irys = rorder;
             while irys < nroots {
-                let ut: f64 = u[irys as usize] * theta;
-                u[irys as usize] = ut / (u[irys as usize] + 1.0f64 - ut);
+                let ut: f64 = *u.offset(irys as isize) * theta;
+                *u.offset(irys as isize) = ut / (*u.offset(irys as isize) + 1.0f64 - ut);
                 *w.offset(irys as isize) *= sqrt_theta;
                 irys += 1;
                 irys;
@@ -5604,11 +5634,11 @@ pub unsafe fn CINTg0_2e(
         theta = omega * omega / (omega * omega + a0);
         x *= theta;
         fac1 *= (theta).sqrt();
-        CINTrys_roots(nroots, x, u.as_mut_ptr(), w);
+        CINTrys_roots(nroots, x, u, w);
         irys = 0_i32;
         while irys < nroots {
-            let ut_0: f64 = u[irys as usize] * theta;
-            u[irys as usize] = ut_0 / (u[irys as usize] + 1.0f64 - ut_0);
+            let ut_0: f64 = *u.offset(irys as isize) * theta;
+            *u.offset(irys as isize) = ut_0 / (*u.offset(irys as isize) + 1.0f64 - ut_0);
             irys += 1;
             irys;
         }
@@ -5631,29 +5661,23 @@ pub unsafe fn CINTg0_2e(
     let rklrx: f64 = *rkl.offset(0_isize) - *((*envs).rx_in_rklrx).offset(0_isize);
     let rklry: f64 = *rkl.offset(1_isize) - *((*envs).rx_in_rklrx).offset(1_isize);
     let rklrz: f64 = *rkl.offset(2_isize) - *((*envs).rx_in_rklrx).offset(2_isize);
-    let mut bc: Rys2eT = Rys2eT {
-        c00x: [0.; 32],
-        c00y: [0.; 32],
-        c00z: [0.; 32],
-        c0px: [0.; 32],
-        c0py: [0.; 32],
-        c0pz: [0.; 32],
-        b01: [0.; 32],
-        b00: [0.; 32],
-        b10: [0.; 32],
-    };
-    let b00: *mut f64 = (bc.b00).as_mut_ptr();
-    let b10: *mut f64 = (bc.b10).as_mut_ptr();
-    let b01: *mut f64 = (bc.b01).as_mut_ptr();
-    let c00x: *mut f64 = (bc.c00x).as_mut_ptr();
-    let c00y: *mut f64 = (bc.c00y).as_mut_ptr();
-    let c00z: *mut f64 = (bc.c00z).as_mut_ptr();
-    let c0px: *mut f64 = (bc.c0px).as_mut_ptr();
-    let c0py: *mut f64 = (bc.c0py).as_mut_ptr();
-    let c0pz: *mut f64 = (bc.c0pz).as_mut_ptr();
+    // 9 x 32 doubles = 2304 B of dead memset per primitive quartet; see the note
+    // on `u` above. Field pointers are taken with addr_of_mut! so the uninit
+    // struct is never referenced by value.
+    let mut bc_store: std::mem::MaybeUninit<Rys2eT> = std::mem::MaybeUninit::uninit();
+    let bc: *mut Rys2eT = bc_store.as_mut_ptr();
+    let b00: *mut f64 = std::ptr::addr_of_mut!((*bc).b00) as *mut f64;
+    let b10: *mut f64 = std::ptr::addr_of_mut!((*bc).b10) as *mut f64;
+    let b01: *mut f64 = std::ptr::addr_of_mut!((*bc).b01) as *mut f64;
+    let c00x: *mut f64 = std::ptr::addr_of_mut!((*bc).c00x) as *mut f64;
+    let c00y: *mut f64 = std::ptr::addr_of_mut!((*bc).c00y) as *mut f64;
+    let c00z: *mut f64 = std::ptr::addr_of_mut!((*bc).c00z) as *mut f64;
+    let c0px: *mut f64 = std::ptr::addr_of_mut!((*bc).c0px) as *mut f64;
+    let c0py: *mut f64 = std::ptr::addr_of_mut!((*bc).c0py) as *mut f64;
+    let c0pz: *mut f64 = std::ptr::addr_of_mut!((*bc).c0pz) as *mut f64;
     irys = 0_i32;
     while irys < nroots {
-        u2 = a0 * u[irys as usize];
+        u2 = a0 * *u.offset(irys as isize);
         tmp4 = 0.5f64 / (u2 * (aij + akl) + a1);
         tmp5 = u2 * tmp4;
         tmp1 = 2.0f64 * tmp5;
@@ -5672,10 +5696,13 @@ pub unsafe fn CINTg0_2e(
         irys += 1;
         irys;
     }
+    // g-buffer length as allocated by the CINT2e_*_loop callers; the transforms
+    // take it as a slice for the noalias information (see CINTg0_2e_2d).
+    let leng = ((*envs).g_size * 3_i32 * ((1_i32 << (*envs).gbits) + 1_i32)) as usize;
     (*envs)
         .f_g0_2d4d
         .expect("f_g0_2d4d not set by CINTinit_int2e_EnvVars")
-        .call(g, &mut bc, envs);
+        .call(std::slice::from_raw_parts_mut(g, leng), bc, envs);
     1_i32
 }
 
@@ -5684,10 +5711,10 @@ impl G0_2d4d {
     ///
     /// # Safety
     ///
-    /// `g` must point at a g-buffer of at least `envs.g_size` doubles and `envs`
-    /// must be the fully initialised `CINTEnvVars` for this quartet, exactly as
-    /// the previous transmuted function pointer required.
-    unsafe fn call(self, g: *mut f64, bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
+    /// `envs` must be the fully initialised `CINTEnvVars` for this quartet,
+    /// exactly as the previous transmuted function pointer required. `g` is a
+    /// slice so the transforms get `noalias` on the g-buffer.
+    unsafe fn call(self, g: &mut [f64], bc: *mut Rys2eT, envs: *mut CINTEnvVars) {
         match self {
             G0_2d4d::Unrolled => CINTg0_2e_2d4d_unrolled(g, bc, envs),
             G0_2d4d::SrUnrolled => CINTsrg0_2e_2d4d_unrolled(g, bc, envs),

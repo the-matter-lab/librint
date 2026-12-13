@@ -6648,7 +6648,16 @@ static RYS_DEG: [usize; 10] = [0, 0, 0, 0, 0, 0, 14, 14, 14, 14];
 // Enzyme). Mid-range 6..=9 index the single flat RT_ALL/WW_ALL tables via
 // an integer offset -- a match over separate per-nroots statics feeding the
 // differentiated cheb() crashes Enzyme's TypeAnalysis on the merged provenance.
+#[inline(always)]
 pub fn rys_roots_ad(nroots: usize, x: f64, u: &mut [f64], w: &mut [f64]) {
+    if nroots <= 5 {
+        unsafe { crate::rys_roots::CINTrys_roots_low(nroots as i32, x, u.as_mut_ptr(), w.as_mut_ptr()) };
+        return;
+    }
+    rys_roots_ad_high(nroots, x, u, w)
+}
+
+fn rys_roots_ad_high(nroots: usize, x: f64, u: &mut [f64], w: &mut [f64]) {
     let cut = 35.0 + 5.0 * nroots as f64;
     if nroots <= 5 || nroots > 9 || x <= 3e-7 || x >= cut {
         unsafe { CINTrys_roots(nroots as i32, x, u.as_mut_ptr(), w.as_mut_ptr()) };
