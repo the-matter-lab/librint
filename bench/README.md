@@ -19,7 +19,7 @@ tree with no copy step.
 
 ```sh
 cd bench
-RUSTFLAGS="-Z autodiff=Enable,LooseTypes" cargo +nightly-2026-05-13 build --release
+RUSTC_WRAPPER=../toolchain/rustc-wrapper.sh cargo +enzyme build --release
 ```
 
 `LooseTypes` is **mandatory**. Without it Enzyme fails with `Cannot deduce type
