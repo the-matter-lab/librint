@@ -594,29 +594,7 @@ pub fn integral2e_fock_sym(
         G
     };
 
-    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|t| *t >= 1)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-        })
-        .min(quartets.len().max(1));
-    let chunk = quartets.len().div_ceil(nthreads.max(1));
-
-    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
-        vec![worker(&quartets)]
-    } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = quartets
-                .chunks(chunk)
-                .map(|qs| scope.spawn(move || worker(qs)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    };
+    let partials: Vec<Vec<f64>> = crate::utils::par_chunks(&quartets, |c| worker(c));
 
     let mut G = vec![0.0; n * n];
     for part in &partials {

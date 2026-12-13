@@ -173,3 +173,30 @@ pub fn split(bas: &[i32]) -> (usize, usize) {
 
     (min as usize, max as usize)
 }
+
+/// Runs `f` over contiguous chunks of `items` on rayon's pool and returns the
+/// per-chunk results in chunk order, so a caller that sums them gets the same
+/// bits whatever the scheduling.
+///
+/// `LIBRINT_NUM_THREADS` caps the thread count (1 = serial, no pool); unset
+/// means rayon's global pool. A caller that already parallelises above us can
+/// use it to stop oversubscription. `LIBRINT_CHUNK` sets the chunk length;
+/// the default is eight chunks per thread: shell quartets differ a lot in
+/// cost, and with one block per thread the slowest block sets the wall time.
+pub fn par_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+    use rayon::prelude::*;
+    let env = |k: &str| {
+        std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|t| *t >= 1)
+    };
+    let requested = env("LIBRINT_NUM_THREADS");
+    let nthreads = requested.unwrap_or_else(rayon::current_num_threads).min(items.len().max(1));
+    if nthreads <= 1 {
+        return vec![f(items)];
+    }
+    let chunk = env("LIBRINT_CHUNK").unwrap_or_else(|| items.len().div_ceil(nthreads * 8));
+    let run = || items.par_chunks(chunk).map(&f).collect::<Vec<R>>();
+    match requested {
+        Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("rayon pool").install(run),
+        None => run(),
+    }
+}

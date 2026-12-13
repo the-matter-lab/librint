@@ -317,29 +317,7 @@ fn d1ef(
         acc
     };
 
-    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|t| *t >= 1)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-        })
-        .min(pairs.len().max(1));
-    let chunk = pairs.len().div_ceil(nthreads.max(1));
-
-    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
-        vec![worker(&pairs)]
-    } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = pairs
-                .chunks(chunk)
-                .map(|ps| scope.spawn(move || worker(ps)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    };
+    let partials: Vec<Vec<f64>> = crate::utils::par_chunks(&pairs, |c| worker(c));
 
     let mut out = vec![0.0; nenv2];
     for part in &partials {
@@ -596,41 +574,17 @@ pub fn dRf(
         dR
     };
 
-    // One contiguous block of quartets per thread. Defaults to all available
-    // parallelism, but a caller that already parallelises above us (PySCF driving
-    // several gradients, a SLURM task pinned to fewer cores) must be able to stop
-    // us oversubscribing, so LIBRINT_NUM_THREADS overrides it. 1 means serial.
-    let nthreads = std::env::var("LIBRINT_NUM_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        })
-        .min(quartets.len().max(1));
-    let chunk = quartets.len().div_ceil(nthreads.max(1));
-
-    let partials: Vec<Vec<f64>> = if nthreads <= 1 || chunk == 0 {
-        vec![worker(&quartets, atm, bas, env1, env2)]
-    } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = quartets
-                .chunks(chunk)
-                .map(|qs| {
-                    let mut atm_l = atm.to_vec();
-                    let mut bas_l = bas.to_vec();
-                    let mut env1_l = env1.to_vec();
-                    let mut env2_l = env2.to_vec();
-                    scope.spawn(move || {
-                        worker(qs, &mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    };
+    let atm: &[_] = &*atm;
+    let bas: &[_] = &*bas;
+    let env1: &[_] = &*env1;
+    let env2: &[_] = &*env2;
+    let partials: Vec<Vec<f64>> = crate::utils::par_chunks(&quartets, |c| {
+        let mut atm_l = atm.to_vec();
+        let mut bas_l = bas.to_vec();
+        let mut env1_l = env1.to_vec();
+        let mut env2_l = env2.to_vec();
+        worker(c, &mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l)
+    });
 
     // reduce in block order so the result does not depend on thread scheduling
     let mut dR = vec![0.0; nenv2];
