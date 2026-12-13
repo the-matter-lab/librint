@@ -17,6 +17,10 @@ debug-assertions = true
 lto = "fat"
 debug = 0
 
+[features]
+# Use the shape-specialized 2e kernel (src/eri_spec.rs) in the reverse.
+eri-shape-spec = []
+
 [profile.release]
 lto = "fat"
 debug = 0

@@ -112,6 +112,9 @@ pub fn two_ad(
     env2: &mut [f64],
 ) {
     let env: Vec<f64> = combine(env1, env2);
+    #[cfg(feature = "eri-shape-spec")]
+    crate::eri_spec::eri_cart(out, shls, atm, bas, &env);
+    #[cfg(not(feature = "eri-shape-spec"))]
     crate::eri::eri_cart(out, shls, atm, bas, &env);
 }
 

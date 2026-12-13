@@ -24,6 +24,10 @@ libc = "0.2.155"
 faer = "0.19.0"
 rayon = "1.11"
 
+[features]
+# Use the shape-specialized 2e kernel (src/eri_spec.rs) in the reverse.
+eri-shape-spec = []
+
 [profile.release]
 lto = "fat"
 debug = 0
