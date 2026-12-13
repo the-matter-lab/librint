@@ -110,6 +110,12 @@ library.dS_u.argtypes =(
 )
 library.dS_u.restype = ctypes.POINTER(ctypes.c_double)
 
+# Absent from a library built before these existed.
+for _name in ("dT_u", "dV_u"):
+    if hasattr(library, _name):
+        getattr(library, _name).argtypes = library.dS_u.argtypes
+        getattr(library, _name).restype = ctypes.POINTER(ctypes.c_double)
+
 library.dS_c.argtypes =(
     ctypes.POINTER(ctypes.c_int),
     ctypes.c_size_t,

@@ -16,7 +16,7 @@
 #![allow(non_snake_case, non_upper_case_globals, non_camel_case_types)]
 #![warn(unsafe_op_in_unsafe_fn)]
 
-use crate::dscf::{coords, dHcoreg, dRg, dS_uncontracted, dSg, danalyticalg, danalyticalg_all, denergyfast, gradenergy};
+use crate::dscf::{coords, dHcoreg, dRg, dS_uncontracted, dSg, dT_uncontracted, dV_uncontracted, danalyticalg, danalyticalg_all, denergyfast, gradenergy};
 use crate::scf::{density, energyfast, integral1e, integral2e, scf};
 
 /// Copy the caller's `atm`/`bas`/`env` arrays into owned `Vec`s.
@@ -141,6 +141,44 @@ pub unsafe extern "C" fn dS_u(
     let dS = dS_uncontracted(&mut atm, &mut bas, &mut env);
 
     leak_vec(dS)
+}
+
+/// Uncontracted kinetic energy derivative, same layout as [`dS_u`].
+///
+/// # Safety
+///
+/// See the module contract. The result must be released with [`free_c`].
+#[no_mangle]
+pub unsafe extern "C" fn dT_u(
+    atm_p: *mut i32,
+    atm_l: usize,
+    bas_p: *mut i32,
+    bas_l: usize,
+    env_p: *mut f64,
+    env_l: usize,
+) -> *mut f64 {
+    let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
+
+    leak_vec(dT_uncontracted(&mut atm, &mut bas, &mut env))
+}
+
+/// Uncontracted nuclear attraction derivative, same layout as [`dS_u`].
+///
+/// # Safety
+///
+/// See the module contract. The result must be released with [`free_c`].
+#[no_mangle]
+pub unsafe extern "C" fn dV_u(
+    atm_p: *mut i32,
+    atm_l: usize,
+    bas_p: *mut i32,
+    bas_l: usize,
+    env_p: *mut f64,
+    env_l: usize,
+) -> *mut f64 {
+    let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
+
+    leak_vec(dV_uncontracted(&mut atm, &mut bas, &mut env))
 }
 
 /// Converged RHF density matrix, `nao * nao` doubles, or NULL if the SCF did

@@ -40,6 +40,14 @@ RUSTC_WRAPPER=../toolchain/rustc-wrapper.sh cargo +enzyme build --release
 - **Basis-parameter gradients** of the frozen-density Hartree-Fock energy
   (exponents and contraction coefficients), 1e and 2e parts, by Enzyme reverse
   mode. Checked against finite differences by `gradtime fd`.
+- **Nuclear (geometry) gradients**: the atom coordinates are active in the
+  same reverses at no extra cost. `dscf.danalyticalf_xyz(mol, P)` returns the
+  RHF nuclear gradient, shape `(natm, 3)`; checked against finite differences
+  and PySCF.
+- **Full derivative tensors** of the overlap, kinetic and nuclear attraction
+  integrals with respect to every basis parameter (`dscf.dSu`, `dTu`, `dVu`,
+  shape `(nparams, nao, nao)`). Forward or reverse mode is picked per shell
+  pair.
 - **Memory-safe 2e kernel** for the reverse (`src/eri.rs`): cartesian,
   l <= 4, any contraction.
 - **Threaded gradient and Fock build** on rayon. `LIBRINT_NUM_THREADS` caps

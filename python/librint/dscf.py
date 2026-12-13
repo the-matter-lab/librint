@@ -36,19 +36,32 @@ def grad(mol, P: np.ndarray) -> np.ndarray:
     denv_c = library.grad_c(atm_ctypes, len(atm.flatten()), bas_ctypes, len(bas.flatten()), env_ctypes, len(env.flatten()), P_ctypes, len(P.flatten()))
     return utils.take(denv_c, (1, s2 - s1)).flatten()
 
-def dSu(mol) -> np.ndarray:
+def _d1e_u(entry, mol) -> np.ndarray:
     atm, bas, env, nelec = utils.prep(mol)
 
     atm_ctypes = atm.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
     bas_ctypes = bas.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
     env_ctypes = env.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    
+
     nshells = utils.angl(bas, 0)
 
     s1, s2 = utils.split(bas)
 
-    dS_u = library.dS_u(atm_ctypes, len(atm.flatten()), bas_ctypes, len(bas.flatten()), env_ctypes, len(env.flatten()))
-    return utils.take(dS_u, (nshells, nshells, s2 - s1)).transpose(2, 0, 1)
+    d = entry(atm_ctypes, len(atm.flatten()), bas_ctypes, len(bas.flatten()), env_ctypes, len(env.flatten()))
+    return utils.take(d, (nshells, nshells, s2 - s1)).transpose(2, 0, 1)
+
+def dSu(mol) -> np.ndarray:
+    """Derivative of every overlap integral with respect to every basis
+    exponent and coefficient, shape (nparams, nao, nao)."""
+    return _d1e_u(library.dS_u, mol)
+
+def dTu(mol) -> np.ndarray:
+    """As dSu, for the kinetic energy integrals."""
+    return _d1e_u(library.dT_u, mol)
+
+def dVu(mol) -> np.ndarray:
+    """As dSu, for the nuclear attraction integrals."""
+    return _d1e_u(library.dV_u, mol)
 
 def dSf(mol, P: np.ndarray) -> np.ndarray:
     atm, bas, env, nelec = utils.prep(mol)
