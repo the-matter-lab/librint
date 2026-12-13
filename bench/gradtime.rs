@@ -24,7 +24,7 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use librint::dscf::{dHcoreg, dRg, dSg, getF, gradenergy};
+use librint::dscf::{coords, dHcoreg, dRg, dSg, dSg_all, getF, gradenergy, gradenergy_all};
 use librint::linalg::matmult;
 use librint::scf::{angl, density, energyfast, integral1e, nmol, ATM_SLOTS};
 use librint::utils::{read_basis, split};
@@ -238,6 +238,52 @@ fn cmd_fd(m: &mut Mol) -> bool {
         fd_s[l] = (ep - em) / (2.0 * h);
     }
 
+    // (c), (d): the same two gates with respect to the atom coordinates ------
+    // The analytic side now includes dEnuc, which `energyfast` contains too.
+    let cslots: Vec<usize> = (0..m.atm.len() / ATM_SLOTS)
+        .flat_map(|a| {
+            let p = m.atm[a * ATM_SLOTS + 1] as usize;
+            [p, p + 1, p + 2]
+        })
+        .collect();
+    let (ana_hr_x, ana_s_x) = {
+        let Mol { atm, bas, env, P, .. } = m;
+        let g = gradenergy_all(atm, bas, env, P);
+        let gs = dSg_all(atm, bas, env, P);
+        (coords(atm, &g.env1), coords(atm, &gs.env1))
+    };
+    let mut fd_hr_x = vec![0.0; cslots.len()];
+    let mut fd_s_x = vec![0.0; cslots.len()];
+    for (t, &slot) in cslots.iter().enumerate() {
+        let x0 = m.env[slot];
+        let h = 1e-5;
+        m.env[slot] = x0 + h;
+        let (ep, sp) = {
+            let s = trQS(m);
+            let Mol { atm, bas, env, P, .. } = m;
+            (energyfast(atm, bas, env, P), s)
+        };
+        m.env[slot] = x0 - h;
+        let (em, sm) = {
+            let s = trQS(m);
+            let Mol { atm, bas, env, P, .. } = m;
+            (energyfast(atm, bas, env, P), s)
+        };
+        m.env[slot] = x0;
+        fd_hr_x[t] = (ep - em) / (2.0 * h);
+        fd_s_x[t] = (sp - sm) / (2.0 * h);
+    }
+    // Many coordinate derivatives are zero by symmetry, so compare against
+    // the largest component instead of entry by entry.
+    let rel_to_max = |a: &[f64], b: &[f64]| -> (f64, f64) {
+        let scale = a.iter().chain(b.iter()).fold(0.0f64, |m, x| m.max(x.abs()));
+        let diff = a.iter().zip(b).fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+        (if scale > 0.0 { diff / scale } else { 0.0 }, scale)
+    };
+    let (whr_x, shr_x) = rel_to_max(&ana_hr_x, &fd_hr_x);
+    let (ws_x, ss_x) = rel_to_max(&ana_s_x, &fd_s_x);
+    let allzero_x = ana_hr_x.iter().all(|x| *x == 0.0) || ana_s_x.iter().all(|x| *x == 0.0);
+
     // ------------------------------------------------------------------------
     let allzero_hr = ana_hr.iter().all(|x| *x == 0.0);
     let allzero_s = ana_s.iter().all(|x| *x == 0.0);
@@ -246,7 +292,8 @@ fn cmd_fd(m: &mut Mol) -> bool {
 
     const TOL: f64 = 1e-4; // central-difference truncation, generously bounded
 
-    let ok = whr < TOL && ws < TOL && !allzero_hr && !allzero_s;
+    let ok = whr < TOL && ws < TOL && !allzero_hr && !allzero_s
+        && whr_x < TOL && ws_x < TOL && !allzero_x;
     println!("{}  ({} params)  {}", m.name, n, if ok { "OK" } else { "FAIL" });
     println!(
         "  dH+dR vs FD(energyfast)   worst rel {:.3e} at [{}]  ana {:+.9e}  fd {:+.9e}{}",
@@ -264,6 +311,13 @@ fn cmd_fd(m: &mut Mol) -> bool {
         bs,
         if allzero_s { "   <-- ANALYTIC IS ALL ZERO" } else { "" }
     );
+    println!(
+        "  d/dxyz of dH+dR+Enuc vs FD   max diff / max {:.3e}  (max {:.3e}){}",
+        whr_x,
+        shr_x,
+        if allzero_x { "   <-- ANALYTIC IS ALL ZERO" } else { "" }
+    );
+    println!("  d/dxyz of dS vs FD           max diff / max {:.3e}  (max {:.3e})", ws_x, ss_x);
     ok
 }
 

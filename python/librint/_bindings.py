@@ -158,6 +158,11 @@ library.danalytical_c.argtypes =(
 )
 library.danalytical_c.restype = ctypes.POINTER(ctypes.c_double)
 
+# Absent from a library built before the coordinate gradient existed.
+if hasattr(library, "danalytical_xyz_c"):
+    library.danalytical_xyz_c.argtypes = library.danalytical_c.argtypes
+    library.danalytical_xyz_c.restype = ctypes.POINTER(ctypes.c_double)
+
 library.denergy_c.argtypes =(
     ctypes.POINTER(ctypes.c_int),
     ctypes.c_size_t,

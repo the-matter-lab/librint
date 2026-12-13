@@ -16,7 +16,7 @@
 #![allow(non_snake_case, non_upper_case_globals, non_camel_case_types)]
 #![warn(unsafe_op_in_unsafe_fn)]
 
-use crate::dscf::{dHcoreg, dRg, dS_uncontracted, dSg, danalyticalg, denergyfast, gradenergy};
+use crate::dscf::{coords, dHcoreg, dRg, dS_uncontracted, dSg, danalyticalg, danalyticalg_all, denergyfast, gradenergy};
 use crate::scf::{density, energyfast, integral1e, integral2e, scf};
 
 /// Copy the caller's `atm`/`bas`/`env` arrays into owned `Vec`s.
@@ -363,6 +363,36 @@ pub unsafe extern "C" fn danalytical_c(
     let dR = danalyticalg(&mut atm, &mut bas, &mut env, &mut P);
 
     leak_vec(dR)
+}
+
+/// The assembled gradient of [`danalytical_c`] with respect to the atom
+/// coordinates, including the nuclear repulsion term: `3 * natm` doubles,
+/// [x0, y0, z0, x1, ...]. With a converged density this is the RHF nuclear
+/// gradient.
+///
+/// # Safety
+///
+/// See the module contract; `P_p` must additionally be valid for reads of
+/// `P_l` doubles. The result must be released with [`free_c`].
+#[no_mangle]
+pub unsafe extern "C" fn danalytical_xyz_c(
+    atm_p: *mut i32,
+    atm_l: usize,
+    bas_p: *mut i32,
+    bas_l: usize,
+    env_p: *mut f64,
+    env_l: usize,
+    P_p: *mut f64,
+    P_l: usize,
+) -> *mut f64 {
+    let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
+
+    let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
+    let P: Vec<f64> = P_slice.to_vec();
+
+    let g = danalyticalg_all(&mut atm, &mut bas, &mut env, &P);
+
+    leak_vec(coords(&atm, &g.env1))
 }
 
 /// Kept for compatibility; delegates to the same assembled gradient as
