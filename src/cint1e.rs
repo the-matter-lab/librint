@@ -1025,7 +1025,7 @@ pub fn cint1e_ovlp_cart_cached(
     nbas: i32,
     env: &mut [f64],
     opt: *mut CINTOpt,
-    cache: &mut [f64],
+    cache: &mut [std::mem::MaybeUninit<u8>],
 ) -> i32 {
     unsafe {
         int1e_ovlp_cart(
@@ -1038,7 +1038,7 @@ pub fn cint1e_ovlp_cart_cached(
             nbas,
             env.as_mut_ptr(),
             opt,
-            cache.as_mut_ptr(),
+            cache.as_mut_ptr() as *mut f64,
         )
     }
 }
@@ -1052,7 +1052,7 @@ pub fn cint1e_nuc_cart_cached(
     nbas: i32,
     env: &mut [f64],
     opt: *mut CINTOpt,
-    cache: &mut [f64],
+    cache: &mut [std::mem::MaybeUninit<u8>],
 ) -> i32 {
     unsafe {
         int1e_nuc_cart(
@@ -1065,7 +1065,7 @@ pub fn cint1e_nuc_cart_cached(
             nbas,
             env.as_mut_ptr(),
             opt,
-            cache.as_mut_ptr(),
+            cache.as_mut_ptr() as *mut f64,
         )
     }
 }
