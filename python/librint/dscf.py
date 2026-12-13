@@ -16,7 +16,7 @@ def _require_grad_domain(mol):
     omega = float(mol._env[8]) if len(mol._env) > 8 else 0.0
     if lmax > GRAD_LMAX or omega != 0.0:
         raise ValueError(
-            f"librint analytic 2e gradient supports only cartesian shells with "
+            f"librint analytic 2e gradient supports only shells with "
             f"l <= {GRAD_LMAX} and no range separation (got max l = {lmax}, "
             f"omega = {omega}); the primal integrals (scf.int2e etc.) cover the "
             f"full domain."

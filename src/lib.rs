@@ -1,6 +1,7 @@
 #![feature(autodiff)]
 
 pub mod scf;
+pub mod sph;
 
 pub mod dscf;
 pub mod p2c;
