@@ -1,7 +1,8 @@
 #![allow(non_snake_case, non_upper_case_globals, non_camel_case_types)]
 
 use crate::cint1e::{
-    cint1e_nuc_cart_cached, cint1e_ovlp_cart_cached, int1e_cache_size_max, Int1eOp,
+    cint1e_nuc_cart_cached, cint1e_ovlp_cart_cached, int1e_cache_size_max, int1e_cache_size_query,
+    Int1eOp,
 };
 use crate::cint_bas::CINTcgto_cart;
 use crate::intor1::cint1e_kin_cart_cached;
@@ -89,6 +90,7 @@ pub fn ovlp(
 }
 
 #[autodiff_reverse(dkin, Duplicated, Const, Const, Const, Duplicated, Duplicated, Duplicated)]
+#[autodiff_forward(fkin, Dual, Const, Const, Const, Const, Dual, Dual)]
 pub fn kin(
     out: &mut [f64],
     shls: &mut [i32],
@@ -114,6 +116,7 @@ pub fn kin(
 }
 
 #[autodiff_reverse(dnuc, Duplicated, Const, Const, Const, Duplicated, Duplicated, Duplicated)]
+#[autodiff_forward(fnuc, Dual, Const, Const, Const, Const, Dual, Dual)]
 pub fn nuc(
     out: &mut [f64],
     shls: &mut [i32],
@@ -180,16 +183,32 @@ pub enum PairMode {
 // (s and p shells, 3 to 20 primitives: 9.5 to 12).
 const REV_PASS_COST: usize = 10;
 
-/// d(overlap integral)/d(env2) for every integral: dS[(nu*n + mu)*nenv2 + l].
+/// d(integral)/d(env2) for every overlap integral: dS[(nu*n + mu)*nenv2 + l].
 pub fn dS_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec<f64> {
-    dS_uncontracted_with(PairMode::Auto, atm, bas, env)
+    d1e_uncontracted_with(Int1eOp::Ovlp, PairMode::Auto, atm, bas, env)
 }
 
-// Every element of a shell pair's block is wanted, and the block depends only
-// on the exponents and coefficients of its two shells. Reverse costs one pass
-// per integral, forward one pass per such parameter, so neither wins always:
-// forward for p and higher shells, reverse for s shells with long contractions.
+/// Same layout as `dS_uncontracted`, kinetic energy integrals.
+pub fn dT_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec<f64> {
+    d1e_uncontracted_with(Int1eOp::Kin, PairMode::Auto, atm, bas, env)
+}
+
+/// Same layout as `dS_uncontracted`, nuclear attraction integrals.
+pub fn dV_uncontracted(atm: &mut [i32], bas: &mut [i32], env: &mut [f64]) -> Vec<f64> {
+    d1e_uncontracted_with(Int1eOp::Nuc, PairMode::Auto, atm, bas, env)
+}
+
 pub fn dS_uncontracted_with(
+    mode: PairMode,
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env: &mut [f64],
+) -> Vec<f64> {
+    d1e_uncontracted_with(Int1eOp::Ovlp, mode, atm, bas, env)
+}
+
+pub fn d1e_uncontracted_with(
+    op: Int1eOp,
     mode: PairMode,
     atm: &mut [i32],
     bas: &mut [i32],
@@ -206,7 +225,7 @@ pub fn dS_uncontracted_with(
 
     let mut envc: Vec<f64> = combine(&env1, &env2);
     let csize =
-        int1e_cache_size_max(Int1eOp::Ovlp, atm, natm as i32, bas, nbas as i32, &mut envc);
+        int1e_cache_size_max(op, atm, natm as i32, bas, nbas as i32, &mut envc);
     let mut cache = vec![0.0; csize];
     let mut dcache = vec![0.0; csize];
     let mut denv = vec![0.0; nenv2];
@@ -229,14 +248,20 @@ pub fn dS_uncontracted_with(
         })
         .collect();
 
+    // S, T and V are symmetric: only shell pairs i >= j are differentiated,
+    // the other triangle is copied at the end.
     let mut mu = 0;
     for i in 0..nbas {
         shls[0] = i as i32;
         let di = CINTcgto_cart(i, bas) as usize;
         let mut nu = 0;
-        for j in 0..nbas {
+        for j in 0..=i {
             shls[1] = j as i32;
             let dj = CINTcgto_cart(j, bas) as usize;
+            // the part of the arena this pair uses; only its shadow is zeroed
+            let used =
+                int1e_cache_size_query(op, &mut shls, atm, natm as i32, bas, nbas as i32, &mut envc)
+                    as usize;
             let mut buf = vec![0.0; di * dj];
             let mut dbuf = vec![0.0; di * dj];
 
@@ -254,20 +279,21 @@ pub fn dS_uncontracted_with(
                 for &l in &ls {
                     buf.fill(0.0);
                     dbuf.fill(0.0);
-                    dcache.fill(0.0);
+                    dcache[..used].fill(0.0);
                     denv[l] = 1.0;
-                    fovlp(
-                        &mut buf,
-                        &mut dbuf,
-                        &mut shls,
-                        atm,
-                        bas,
-                        &mut env1,
-                        &mut env2,
-                        &mut denv,
-                        arena_bytes(&mut cache),
-                        arena_bytes(&mut dcache),
-                    );
+                    let (ca, dca) = (arena_bytes(&mut cache), arena_bytes(&mut dcache));
+                    let (e1, e2) = (&mut env1, &mut env2);
+                    match op {
+                        Int1eOp::Ovlp => {
+                            fovlp(&mut buf, &mut dbuf, &mut shls, atm, bas, e1, e2, &mut denv, ca, dca)
+                        }
+                        Int1eOp::Kin => {
+                            fkin(&mut buf, &mut dbuf, &mut shls, atm, bas, e1, e2, &mut denv, ca, dca)
+                        }
+                        Int1eOp::Nuc => {
+                            fnuc(&mut buf, &mut dbuf, &mut shls, atm, bas, e1, e2, &mut denv, ca, dca)
+                        }
+                    }
                     denv[l] = 0.0;
                     let mut c = 0;
                     for nuj in nu..(nu + dj) {
@@ -284,20 +310,21 @@ pub fn dS_uncontracted_with(
                         buf.fill(0.0);
                         dbuf[c] = 1.0;
                         denv.fill(0.0);
-                        dcache.fill(0.0);
-                        dovlp(
-                            &mut buf,
-                            &mut dbuf,
-                            &mut shls,
-                            atm,
-                            bas,
-                            &mut env1,
-                            &mut denv1,
-                            &mut env2,
-                            &mut denv,
-                            arena_bytes(&mut cache),
-                            arena_bytes(&mut dcache),
-                        );
+                        dcache[..used].fill(0.0);
+                        let (ca, dca) = (arena_bytes(&mut cache), arena_bytes(&mut dcache));
+                        let (e1, d1, e2) = (&mut env1, &mut denv1, &mut env2);
+                        let sh = &mut shls;
+                        match op {
+                            Int1eOp::Ovlp => {
+                                dovlp(&mut buf, &mut dbuf, sh, atm, bas, e1, d1, e2, &mut denv, ca, dca)
+                            }
+                            Int1eOp::Kin => {
+                                dkin(&mut buf, &mut dbuf, sh, atm, bas, e1, d1, e2, &mut denv, ca, dca)
+                            }
+                            Int1eOp::Nuc => {
+                                dnuc(&mut buf, &mut dbuf, sh, atm, bas, e1, d1, e2, &mut denv, ca, dca)
+                            }
+                        }
                         for &l in &ls {
                             dS[(nuj * nshells + mui) * nenv2 + l] = denv[l];
                         }
@@ -310,6 +337,13 @@ pub fn dS_uncontracted_with(
             nu += dj;
         }
         mu += di;
+    }
+
+    for a in 0..nshells {
+        for b in 0..a {
+            let (src, dst) = ((b * nshells + a) * nenv2, (a * nshells + b) * nenv2);
+            dS.copy_within(src..src + nenv2, dst);
+        }
     }
 
     dS
