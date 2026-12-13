@@ -1,0 +1,86 @@
+diff --git a/llvm/lib/Analysis/MemoryDependenceAnalysis.cpp b/llvm/lib/Analysis/MemoryDependenceAnalysis.cpp
+index 6fda89af4867..6c4ce49e9c23 100644
+--- a/llvm/lib/Analysis/MemoryDependenceAnalysis.cpp
++++ b/llvm/lib/Analysis/MemoryDependenceAnalysis.cpp
+@@ -864,8 +864,9 @@ void MemoryDependenceResults::getNonLocalPointerDependency(
+     auto NonLocalDefIt = NonLocalDefsCache.find(QueryInst);
+     if (NonLocalDefIt != NonLocalDefsCache.end()) {
+       Result.push_back(NonLocalDefIt->second);
+-      ReverseNonLocalDefsCache[NonLocalDefIt->second.getResult().getInst()]
+-          .erase(QueryInst);
++      RemoveFromReverseMap<const Value *>(
++          ReverseNonLocalDefsCache, NonLocalDefIt->second.getResult().getInst(),
++          QueryInst);
+       NonLocalDefsCache.erase(NonLocalDefIt);
+       return;
+     }
+@@ -1500,8 +1501,10 @@ void MemoryDependenceResults::removeCachedNonLocalPointerDependencies(
+     if (auto *I = dyn_cast<Instruction>(P.getPointer())) {
+       auto toRemoveIt = ReverseNonLocalDefsCache.find(I);
+       if (toRemoveIt != ReverseNonLocalDefsCache.end()) {
+-        for (const auto *entry : toRemoveIt->second)
+-          NonLocalDefsCache.erase(entry);
++        for (const auto *Entry : toRemoveIt->second) {
++          [[maybe_unused]] bool Removed = NonLocalDefsCache.erase(Entry);
++          assert(Removed && "Reverse non-local def map out of sync?");
++        }
+         ReverseNonLocalDefsCache.erase(toRemoveIt);
+       }
+     }
+@@ -1583,12 +1586,22 @@ void MemoryDependenceResults::removeInstruction(Instruction *RemInst) {
+     if (toRemoveIt != NonLocalDefsCache.end()) {
+       assert(isa<LoadInst>(RemInst) &&
+              "only load instructions should be added directly");
+-      const Instruction *DepV = toRemoveIt->second.getResult().getInst();
+-      ReverseNonLocalDefsCache.find(DepV)->second.erase(RemInst);
++      Instruction *DepV = toRemoveIt->second.getResult().getInst();
++      RemoveFromReverseMap<const Value *>(ReverseNonLocalDefsCache, DepV,
++                                          RemInst);
+       NonLocalDefsCache.erase(toRemoveIt);
+     }
+   }
+ 
++  auto ReverseNonLocalDefIt = ReverseNonLocalDefsCache.find(RemInst);
++  if (ReverseNonLocalDefIt != ReverseNonLocalDefsCache.end()) {
++    for (const Value *QueryInst : ReverseNonLocalDefIt->second) {
++      [[maybe_unused]] bool Removed = NonLocalDefsCache.erase(QueryInst);
++      assert(Removed && "Reverse non-local def map out of sync?");
++    }
++    ReverseNonLocalDefsCache.erase(ReverseNonLocalDefIt);
++  }
++
+   // Loop over all of the things that depend on the instruction we're removing.
+   SmallVector<std::pair<Instruction *, Instruction *>, 8> ReverseDepsToAdd;
+ 
+diff --git a/llvm/test/Transforms/GVN/pr46054-md-nonlocaldefcache-cleanup.ll b/llvm/test/Transforms/GVN/pr46054-md-nonlocaldefcache-cleanup.ll
+index 6ed447a5f2f7..66d59ed7e598 100644
+--- a/llvm/test/Transforms/GVN/pr46054-md-nonlocaldefcache-cleanup.ll
++++ b/llvm/test/Transforms/GVN/pr46054-md-nonlocaldefcache-cleanup.ll
+@@ -78,4 +78,27 @@ declare void @fn.ptr(ptr)
+ 
+ declare noalias ptr @data.ptr()
+ 
++define i32 @test_non_pointer_load_deleted_as_cached_def(ptr %p, i1 %c) {
++; CHECK-LABEL: @test_non_pointer_load_deleted_as_cached_def(
++; CHECK-NEXT:  entry:
++; CHECK-NEXT:    br i1 [[C:%.*]], label [[A:%.*]], label [[MID:%.*]]
++; CHECK:       a:
++; CHECK-NEXT:    br label [[MID]]
++; CHECK:       mid:
++; CHECK-NEXT:    [[Q:%.*]] = load atomic i32, ptr [[P:%.*]] unordered, align 4, !invariant.group !0
++; CHECK-NEXT:    ret i32 [[Q]]
++;
++entry:
++  %x = load i32, ptr %p, align 4, !invariant.group !0
++  br i1 %c, label %a, label %mid
++
++a:
++  br label %mid
++
++mid:
++  %q = load atomic i32, ptr %p unordered, align 4, !invariant.group !0
++  %d = add i32 %x, 0
++  ret i32 %q
++}
++
+ !0 = distinct !{}
