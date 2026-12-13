@@ -105,6 +105,20 @@ def danalyticalf(mol, P: np.ndarray) -> np.ndarray:
     dR_c = library.danalytical_c(atm_ctypes, len(atm.flatten()), bas_ctypes, len(bas.flatten()), env_ctypes, len(env.flatten()), P_ctypes, len(P.flatten()))
     return utils.take(dR_c, (s2 - s1,))
 
+def danalyticalf_xyz(mol, P: np.ndarray) -> np.ndarray:
+    """Gradient with respect to the atom coordinates, shape (natm, 3), in
+    Hartree/Bohr. With a converged density P this is the RHF nuclear gradient."""
+    _require_grad_domain(mol)
+    atm, bas, env, nelec = utils.prep(mol)
+
+    atm_ctypes = atm.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+    bas_ctypes = bas.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+    env_ctypes = env.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    P_ctypes = P.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    g = library.danalytical_xyz_c(atm_ctypes, len(atm.flatten()), bas_ctypes, len(bas.flatten()), env_ctypes, len(env.flatten()), P_ctypes, len(P.flatten()))
+    return utils.take(g, (len(atm), 3))
+
 def denergyf(mol, P: np.ndarray) -> np.ndarray:
     _require_grad_domain(mol)
     atm, bas, env, nelec = utils.prep(mol)

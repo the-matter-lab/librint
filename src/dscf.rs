@@ -17,12 +17,52 @@ fn arena_bytes(v: &mut [f64]) -> &mut [std::mem::MaybeUninit<u8>] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 8) }
 }
 
+/// A gradient split the way `utils::split` splits `env`: `env2` holds the basis
+/// exponents and contraction coefficients, `env1` everything before them,
+/// which includes the atom coordinates (see `coords`). The other `env1` slots
+/// are settings; their entries here mean nothing.
+pub struct EnvGrad {
+    pub env2: Vec<f64>,
+    pub env1: Vec<f64>,
+}
+
+/// The atom-coordinate entries of an `env1` gradient, [x0, y0, z0, x1, ...].
+pub fn coords(atm: &[i32], g1: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(atm.len() / 6 * 3);
+    for a in 0..atm.len() / 6 {
+        let p = atm[6 * a + 1] as usize;
+        out.extend_from_slice(&g1[p..p + 3]);
+    }
+    out
+}
+
+// Nuclear repulsion energy, as in scf::energyfast.
+#[autodiff_reverse(denuc, Const, Duplicated, Active)]
+pub fn enuc(atm: &[i32], env1: &[f64]) -> f64 {
+    let natm = atm.len() / 6;
+    let mut e = 0.0;
+    for i in 0..natm {
+        let pi = atm[6 * i + 1] as usize;
+        for j in 0..i {
+            let pj = atm[6 * j + 1] as usize;
+            let d = [env1[pi] - env1[pj], env1[pi + 1] - env1[pj + 1], env1[pi + 2] - env1[pj + 2]];
+            e += (atm[6 * i] * atm[6 * j]) as f64 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        }
+    }
+    e
+}
+
+// `env1` is Duplicated in all four reverses below: with the coordinates active
+// the reverse costs the same (measured ratio 0.97-1.02) and the env2 gradient
+// is bit-identical, so there is no Const variant. The reverse adds into the
+// env1 shadow, so the drivers pass their accumulator straight in.
+//
 // `cache` is CINT1e_drv's scratch arena, passed in rather than malloc'd inside.
 // It is Duplicated, not Const: the drv puts its gctr accumulator at the front of
 // the arena, so the adjoint of `out` flows back to `env2` *through* the cache --
 // marking it Const would silently drop that path. Callers must zero the shadow
 // (`dcache`) before each reverse; the driver loops below do.
-#[autodiff_reverse(dovlp, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
+#[autodiff_reverse(dovlp, Duplicated, Const, Const, Const, Duplicated, Duplicated, Duplicated)]
 #[autodiff_forward(fovlp, Dual, Const, Const, Const, Const, Dual, Dual)]
 pub fn ovlp(
     out: &mut [f64],
@@ -48,7 +88,7 @@ pub fn ovlp(
     );
 }
 
-#[autodiff_reverse(dkin, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
+#[autodiff_reverse(dkin, Duplicated, Const, Const, Const, Duplicated, Duplicated, Duplicated)]
 pub fn kin(
     out: &mut [f64],
     shls: &mut [i32],
@@ -73,7 +113,7 @@ pub fn kin(
     );
 }
 
-#[autodiff_reverse(dnuc, Duplicated, Const, Const, Const, Const, Duplicated, Duplicated)]
+#[autodiff_reverse(dnuc, Duplicated, Const, Const, Const, Duplicated, Duplicated, Duplicated)]
 pub fn nuc(
     out: &mut [f64],
     shls: &mut [i32],
@@ -109,7 +149,7 @@ pub fn nuc(
 // reverse that perf attributes to glibc malloc is Enzyme's own tape, not this.
 // Worse, that version silently produced an all-zero gradient: Enzyme did not
 // propagate the adjoint back through the memcpy into env2. Keep combine().
-#[autodiff_reverse(dtwo_ad, Duplicated, Const, Const, Const, Const, Duplicated)]
+#[autodiff_reverse(dtwo_ad, Duplicated, Const, Const, Const, Duplicated, Duplicated)]
 pub fn two_ad(
     out: &mut [f64],
     shls: &mut [i32],
@@ -170,6 +210,8 @@ pub fn dS_uncontracted_with(
     let mut cache = vec![0.0; csize];
     let mut dcache = vec![0.0; csize];
     let mut denv = vec![0.0; nenv2];
+    // env1 shadow for the reverse; its contents are not used here
+    let mut denv1 = vec![0.0; env1.len()];
     let mut shls = vec![0; 4];
 
     // env2 indices of the exponents and coefficients of each shell
@@ -250,6 +292,7 @@ pub fn dS_uncontracted_with(
                             atm,
                             bas,
                             &mut env1,
+                            &mut denv1,
                             &mut env2,
                             &mut denv,
                             arena_bytes(&mut cache),
@@ -278,7 +321,7 @@ fn dSf(
     env1: &mut [f64],
     env2: &mut [f64],
     Q: &[f64],
-) -> Vec<f64> {
+) -> EnvGrad {
     d1ef(Int1eOp::Ovlp, atm, bas, env1, env2, Q)
 }
 
@@ -288,7 +331,7 @@ fn dTf(
     env1: &mut [f64],
     env2: &mut [f64],
     P: &[f64],
-) -> Vec<f64> {
+) -> EnvGrad {
     d1ef(Int1eOp::Kin, atm, bas, env1, env2, P)
 }
 
@@ -309,7 +352,7 @@ fn d1ef(
     env1: &mut [f64],
     env2: &mut [f64],
     W: &[f64],
-) -> Vec<f64> {
+) -> EnvGrad {
     let (natm, nbas) = nmol(atm, bas);
     let nshells = angl(bas, 0);
     let nenv2 = env2.len();
@@ -334,13 +377,14 @@ fn d1ef(
     let env1_ro: &[f64] = env1;
     let env2_ro: &[f64] = env2;
 
-    let worker = move |ps: &[(usize, usize)]| -> Vec<f64> {
+    let worker = move |ps: &[(usize, usize)]| -> (Vec<f64>, Vec<f64>) {
         let mut atm_l = atm_ro.to_vec();
         let mut bas_l = bas_ro.to_vec();
         let mut env1_l = env1_ro.to_vec();
         let mut env2_l = env2_ro.to_vec();
 
         let mut acc = vec![0.0; nenv2];
+        let mut acc1 = vec![0.0; env1_ro.len()];
         let mut shls = vec![0; 4];
         let dmax = (0..nbas).map(|s| offs_ref[s + 1] - offs_ref[s]).max().unwrap_or(0);
         let mut buf = vec![0.0; dmax * dmax];
@@ -368,49 +412,41 @@ fn d1ef(
             }
             denv.fill(0.0);
             dcache.fill(0.0);
-            let args = (
-                &mut buf[..sz],
-                &mut dbuf[..sz],
-                &mut shls,
-                &mut atm_l,
-                &mut bas_l,
-                &mut env1_l,
-                &mut env2_l,
-                &mut denv,
-                arena_bytes(&mut cache),
-                arena_bytes(&mut dcache),
-            );
+            let (b, db) = (&mut buf[..sz], &mut dbuf[..sz]);
+            let (c, dc) = (arena_bytes(&mut cache), arena_bytes(&mut dcache));
+            let (a, s, e1, e2) = (&mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l);
             match op {
-                Int1eOp::Ovlp => dovlp(
-                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
-                    args.9,
-                ),
-                Int1eOp::Kin => dkin(
-                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
-                    args.9,
-                ),
-                Int1eOp::Nuc => dnuc(
-                    args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
-                    args.9,
-                ),
+                Int1eOp::Ovlp => {
+                    dovlp(b, db, &mut shls, a, s, e1, &mut acc1, e2, &mut denv, c, dc)
+                }
+                Int1eOp::Kin => dkin(b, db, &mut shls, a, s, e1, &mut acc1, e2, &mut denv, c, dc),
+                Int1eOp::Nuc => dnuc(b, db, &mut shls, a, s, e1, &mut acc1, e2, &mut denv, c, dc),
             }
             for l in 0..nenv2 {
                 acc[l] += denv[l];
             }
         }
 
-        acc
+        (acc, acc1)
     };
 
-    let partials: Vec<Vec<f64>> = crate::utils::par_chunks(&pairs, |c| worker(c));
+    let partials: Vec<(Vec<f64>, Vec<f64>)> = crate::utils::par_chunks(&pairs, |c| worker(c));
+    sum_partials(&partials, nenv2, env1_ro.len())
+}
 
-    let mut out = vec![0.0; nenv2];
-    for part in &partials {
+// reduce per-chunk gradients in chunk order, so the result does not depend on
+// thread scheduling
+fn sum_partials(partials: &[(Vec<f64>, Vec<f64>)], nenv2: usize, nenv1: usize) -> EnvGrad {
+    let mut g = EnvGrad { env2: vec![0.0; nenv2], env1: vec![0.0; nenv1] };
+    for (p2, p1) in partials {
         for l in 0..nenv2 {
-            out[l] += part[l];
+            g.env2[l] += p2[l];
+        }
+        for l in 0..nenv1 {
+            g.env1[l] += p1[l];
         }
     }
-    out
+    g
 }
 
 fn dVf(
@@ -419,26 +455,33 @@ fn dVf(
     env1: &mut [f64],
     env2: &mut [f64],
     P: &[f64],
-) -> Vec<f64> {
+) -> EnvGrad {
     d1ef(Int1eOp::Nuc, atm, bas, env1, env2, P)
 }
 
 pub fn dHcoreg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
+    dHcoreg_all(atm, bas, env, P).env2
+}
+
+pub fn dHcoreg_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
     let (s1, s2) = split(bas);
 
     let mut env1: Vec<f64> = env[0..s1].to_vec();
     let mut env2: Vec<f64> = env[s1..s2].to_vec();
 
-    let mut dHcore = vec![0.0; env2.len()];
-
-    let dT = dTf(atm, bas, &mut env1, &mut env2, P);
+    let mut dT = dTf(atm, bas, &mut env1, &mut env2, P);
     let dV = dVf(atm, bas, &mut env1, &mut env2, P);
+    add(&mut dT, 1.0, &dV);
+    dT
+}
 
-    for i in 0..env2.len() {
-        dHcore[i] = dT[i] + dV[i];
+fn add(g: &mut EnvGrad, f: f64, h: &EnvGrad) {
+    for i in 0..g.env2.len() {
+        g.env2[i] += f * h.env2[i];
     }
-
-    dHcore
+    for i in 0..g.env1.len() {
+        g.env1[i] += f * h.env1[i];
+    }
 }
 
 pub fn getF(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
@@ -462,6 +505,10 @@ pub fn getF(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec
 }
 
 pub fn dSg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
+    dSg_all(atm, bas, env, P).env2
+}
+
+pub fn dSg_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
     let nshells = angl(bas, 0);
 
     let F = getF(atm, bas, env, P);
@@ -484,6 +531,16 @@ pub fn dRf(
     env2: &mut [f64],
     P: &[f64],
 ) -> Vec<f64> {
+    dRf_all(atm, bas, env1, env2, P).env2
+}
+
+pub fn dRf_all(
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env1: &mut [f64],
+    env2: &mut [f64],
+    P: &[f64],
+) -> EnvGrad {
     // 8-fold permutational symmetry: only canonical quartets (i>=j, k>=l,
     // (i,j)>=(k,l)) are differentiated; each element seed sums the energy-
     // expression weight over the quartet's permutation images, so by adjoint
@@ -532,13 +589,14 @@ pub fn dRf(
                        bas: &mut [i32],
                        env1: &mut [f64],
                        env2: &mut [f64]|
-          -> Vec<f64> {
+          -> (Vec<f64>, Vec<f64>) {
         let w = |a: usize, b: usize, c: usize, d: usize| -> f64 {
             0.5 * (P[a * nshells + b] * P[c * nshells + d]
                 - 0.5 * P[a * nshells + c] * P[b * nshells + d])
         };
 
         let mut dR = vec![0.0; nenv2];
+        let mut dR1 = vec![0.0; env1.len()];
         let mut shls = vec![0; 4];
         let mut buf = vec![0.0; bufmax];
         let mut dbuf = vec![0.0; bufmax];
@@ -648,6 +706,7 @@ pub fn dRf(
                         atm,
                         bas,
                         env1,
+                        &mut dR1,
                         env2,
                         &mut denv,
                     );
@@ -656,14 +715,14 @@ pub fn dRf(
                     }
         }
 
-        dR
+        (dR, dR1)
     };
 
     let atm: &[_] = &*atm;
     let bas: &[_] = &*bas;
     let env1: &[_] = &*env1;
     let env2: &[_] = &*env2;
-    let partials: Vec<Vec<f64>> = crate::utils::par_chunks(&quartets, |c| {
+    let partials: Vec<(Vec<f64>, Vec<f64>)> = crate::utils::par_chunks(&quartets, |c| {
         let mut atm_l = atm.to_vec();
         let mut bas_l = bas.to_vec();
         let mut env1_l = env1.to_vec();
@@ -671,37 +730,33 @@ pub fn dRf(
         worker(c, &mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l)
     });
 
-    // reduce in block order so the result does not depend on thread scheduling
-    let mut dR = vec![0.0; nenv2];
-    for part in &partials {
-        for t in 0..nenv2 {
-            dR[t] += part[t];
-        }
-    }
-
-    dR
+    sum_partials(&partials, nenv2, env1.len())
 }
 
 pub fn dRg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
+    dRg_all(atm, bas, env, P).env2
+}
+
+pub fn dRg_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
     let (s1, s2) = split(bas);
 
     let mut env1: Vec<f64> = env[0..s1].to_vec();
     let mut env2: Vec<f64> = env[s1..s2].to_vec();
 
-    dRf(atm, bas, &mut env1, &mut env2, P)
+    dRf_all(atm, bas, &mut env1, &mut env2, P)
 }
 
 pub fn danalyticalg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
-    let dH = dHcoreg(atm, bas, env, P);
-    let dR = dRg(atm, bas, env, P);
-    let dS = dSg(atm, bas, env, P);
+    danalyticalg_all(atm, bas, env, P).env2
+}
 
-    let mut dtotal = vec![0.0; dH.len()];
-    for i in 0..dtotal.len() {
-        dtotal[i] = dH[i] + dR[i] - 0.5 * dS[i];
-    }
-
-    dtotal
+/// dH + dR - 0.5 dS, plus the nuclear repulsion term in the `env1` part. With
+/// a converged density its coordinate entries are the RHF nuclear gradient.
+pub fn danalyticalg_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
+    let mut g = gradenergy_all(atm, bas, env, P);
+    let dS = dSg_all(atm, bas, env, P);
+    add(&mut g, -0.5, &dS);
+    g
 }
 
 // The fused whole-energy Enzyme reverses (of `energywrap` and `energyf`) used
@@ -713,15 +768,19 @@ pub fn danalyticalg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]
 // assembled path, and shares nothing but a name with the old reverse.
 
 pub fn gradenergy(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
-    // 1/2 tr(P(H+F)) = tr(PH) + 1/2 tr(PGP), assembled from the batched
-    // part-wise adjoints (each of which IS an Enzyme reverse).
-    let dH = dHcoreg(atm, bas, env, P);
-    let dR = dRg(atm, bas, env, P);
-    let mut denv = vec![0.0; dH.len()];
-    for i in 0..denv.len() {
-        denv[i] = dH[i] + dR[i];
-    }
-    denv
+    gradenergy_all(atm, bas, env, P).env2
+}
+
+/// Gradient of the frozen-P energy `scf::energyfast`:
+/// 1/2 tr(P(H+F)) + Enuc = tr(PH) + 1/2 tr(PGP) + Enuc, assembled from the
+/// batched part-wise adjoints (each of which IS an Enzyme reverse).
+pub fn gradenergy_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
+    let mut g = dHcoreg_all(atm, bas, env, P);
+    let dR = dRg_all(atm, bas, env, P);
+    add(&mut g, 1.0, &dR);
+    let (s1, _) = split(bas);
+    denuc(atm, &env[0..s1], &mut g.env1, 1.0);
+    g
 }
 
 pub fn denergyfast(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
