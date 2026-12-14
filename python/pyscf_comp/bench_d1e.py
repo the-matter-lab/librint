@@ -25,11 +25,12 @@ SYSTEMS = [
     ("def2-tzvp", "CH4"), ("def2-tzvp", "C3H8"),
 ]
 INTS = ("int1e_ovlp", "int1e_kin", "int1e_nuc")
+# BENCH_THREADS cores per run (default 1); the worker is pinned to that many
+NTHREADS = int(os.environ.get("BENCH_THREADS", "1"))
 
 
 def worker(engine, geo, basis):
-    core = sorted(os.sched_getaffinity(0))[0]
-    os.sched_setaffinity(0, {core})
+    os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:NTHREADS]))
     state = {"peak_kb": -1}
     _start_sampler(state)
     out = {}
@@ -71,8 +72,10 @@ def worker(engine, geo, basis):
 def spawn(engine, geo, basis, timeout):
     env = dict(os.environ, PYTHONHASHSEED="0")
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-        env[var] = "1"
-    env["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+        env[var] = str(NTHREADS)
+    env["LIBRINT_NUM_THREADS"] = str(NTHREADS)
+    if NTHREADS == 1:
+        env["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
     t0 = time.perf_counter()
     try:
         p = subprocess.run([sys.executable, os.path.abspath(__file__), "--worker", engine, geo, basis],

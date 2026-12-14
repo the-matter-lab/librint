@@ -50,7 +50,7 @@ RUSTC_WRAPPER=../toolchain/rustc-wrapper.sh cargo +enzyme build --release
   pair.
 - **Memory-safe 2e kernel** for the reverse (`src/eri.rs`): cartesian,
   l <= 4, any contraction.
-- **Threaded gradient and Fock build** on rayon. `LIBRINT_NUM_THREADS` caps
+- **Threaded gradient, Fock build and derivative tensors** on rayon. `LIBRINT_NUM_THREADS` caps
   the thread count (1 = serial); unset uses all cores.
 - **`eri-shape-spec`** (cargo feature, off by default): 2e kernels specialized
   on the s/p quartet shape. Experimental; add `--features eri-shape-spec` to
