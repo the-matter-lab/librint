@@ -194,9 +194,26 @@ pub fn par_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sync) -
         return vec![f(items)];
     }
     let chunk = env("LIBRINT_CHUNK").unwrap_or_else(|| items.len().div_ceil(nthreads * 8));
-    let run = || items.par_chunks(chunk).map(&f).collect::<Vec<R>>();
-    match requested {
-        Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("rayon pool").install(run),
-        None => run(),
-    }
+    with_pool(requested, || items.par_chunks(chunk).map(&f).collect::<Vec<R>>())
+}
+
+/// Runs `run` on a pool of `requested` threads, or on rayon's global pool for
+/// `None`. Pools are built once per thread count and kept: building one costs
+/// about a millisecond, more than a whole call on a small molecule.
+fn with_pool<R: Send>(requested: Option<usize>, run: impl FnOnce() -> R + Send) -> R {
+    use std::sync::{Arc, Mutex};
+    static POOLS: Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(Vec::new());
+    let Some(n) = requested else { return run() };
+    let pool = {
+        let mut pools = POOLS.lock().unwrap();
+        match pools.iter().find(|p| p.0 == n) {
+            Some(p) => p.1.clone(),
+            None => {
+                let p = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("rayon pool"));
+                pools.push((n, p.clone()));
+                p
+            }
+        }
+    };
+    pool.install(run)
 }
