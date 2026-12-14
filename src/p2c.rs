@@ -181,6 +181,35 @@ pub unsafe extern "C" fn dV_u(
     leak_vec(dV_uncontracted(&mut atm, &mut bas, &mut env))
 }
 
+/// Uncontracted derivative tensor written into `out` (zeroed by the caller,
+/// `nao * nao * nparams` doubles, layout of [`dS_u`]). `op` is 0 for overlap,
+/// 1 for kinetic energy, 2 for nuclear attraction.
+///
+/// # Safety
+///
+/// See the module contract. `out_p` must be valid for writes of `out_l` doubles.
+#[no_mangle]
+pub unsafe extern "C" fn d1e_u_into(
+    op: i32,
+    atm_p: *mut i32,
+    atm_l: usize,
+    bas_p: *mut i32,
+    bas_l: usize,
+    env_p: *mut f64,
+    env_l: usize,
+    out_p: *mut f64,
+    out_l: usize,
+) {
+    let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_p, out_l) };
+    let op = match op {
+        0 => crate::cint1e::Int1eOp::Ovlp,
+        1 => crate::cint1e::Int1eOp::Kin,
+        _ => crate::cint1e::Int1eOp::Nuc,
+    };
+    crate::dscf::d1e_uncontracted_into(op, crate::dscf::PairMode::Auto, &mut atm, &mut bas, &mut env, out);
+}
+
 /// Converged RHF density matrix, `nao * nao` doubles, or NULL if the SCF did
 /// not converge within `imax` cycles to `conv`.
 ///
