@@ -44,6 +44,11 @@ RUSTC_WRAPPER=../toolchain/rustc-wrapper.sh cargo +enzyme build --release
   same reverses at no extra cost. `dscf.danalyticalf_xyz(mol, P)` returns the
   RHF nuclear gradient, shape `(natm, 3)`; checked against finite differences
   and PySCF.
+- **Parameters per angular component**: `components.split_components(mol)`
+  gives px, py, pz (and the d, f components) exponents and coefficients of
+  their own, and the ordinary gradients then return their derivatives
+  separately. Functions on centres without a nucleus (PySCF ghost atoms) get
+  their position gradient from `dscf.danalyticalf_xyz`.
 - **Full derivative tensors** of the overlap, kinetic and nuclear attraction
   integrals with respect to every basis parameter (`dscf.dSu`, `dTu`, `dVu`,
   shape `(nparams, nao, nao)`). Forward or reverse mode is picked per shell

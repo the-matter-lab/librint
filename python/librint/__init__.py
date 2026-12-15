@@ -3,6 +3,7 @@ from ._bindings import library  # noqa: F401
 from . import scf
 from . import dscf
 from . import utils
+from . import components
 
 
 def sanity_check():
