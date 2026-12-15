@@ -116,6 +116,13 @@ for _name in ("dT_u", "dV_u"):
         getattr(library, _name).argtypes = library.dS_u.argtypes
         getattr(library, _name).restype = ctypes.POINTER(ctypes.c_double)
 
+if hasattr(library, "d1e_u_into"):
+    library.d1e_u_into.argtypes = (ctypes.c_int,) + library.dS_u.argtypes + (
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_size_t,
+    )
+    library.d1e_u_into.restype = None
+
 library.dS_c.argtypes =(
     ctypes.POINTER(ctypes.c_int),
     ctypes.c_size_t,

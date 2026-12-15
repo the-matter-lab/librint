@@ -214,24 +214,32 @@ pub fn d1e_uncontracted_with(
     bas: &mut [i32],
     env: &mut [f64],
 ) -> Vec<f64> {
+    let (nshells, (s1, s2)) = (angl(bas, 0), split(bas));
+    let mut dS = vec![0.0; nshells * nshells * (s2 - s1)];
+    d1e_uncontracted_into(op, mode, atm, bas, env, &mut dS);
+    dS
+}
+
+/// As `d1e_uncontracted_with`, into a zeroed buffer of the caller, so a
+/// binding can hand in its own array and skip a copy of the tensor.
+pub fn d1e_uncontracted_into(
+    op: Int1eOp,
+    mode: PairMode,
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env: &mut [f64],
+    dS: &mut [f64],
+) {
     let (natm, nbas) = nmol(atm, bas);
     let nshells = angl(bas, 0);
     let (s1, s2) = split(bas);
-    let mut env1: Vec<f64> = env[0..s1].to_vec();
-    let mut env2: Vec<f64> = env[s1..s2].to_vec();
+    let env1: Vec<f64> = env[0..s1].to_vec();
+    let env2: Vec<f64> = env[s1..s2].to_vec();
     let nenv2 = env2.len();
 
-    let mut dS = vec![0.0; nshells * nshells * nenv2];
+    assert_eq!(dS.len(), nshells * nshells * nenv2);
 
-    let mut envc: Vec<f64> = combine(&env1, &env2);
-    let csize =
-        int1e_cache_size_max(op, atm, natm as i32, bas, nbas as i32, &mut envc);
-    let mut cache = vec![0.0; csize];
-    let mut dcache = vec![0.0; csize];
-    let mut denv = vec![0.0; nenv2];
-    // env1 shadow for the reverse; its contents are not used here
-    let mut denv1 = vec![0.0; env1.len()];
-    let mut shls = vec![0; 4];
+    let envc: Vec<f64> = combine(&env1, &env2);
 
     // env2 indices of the exponents and coefficients of each shell
     let params: Vec<Vec<usize>> = (0..nbas)
@@ -248,15 +256,44 @@ pub fn d1e_uncontracted_with(
         })
         .collect();
 
-    // S, T and V are symmetric: only shell pairs i >= j are differentiated,
-    // the other triangle is copied at the end.
+    // S, T and V are symmetric: only shell pairs i >= j are differentiated.
+    let mut pairs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(nbas * (nbas + 1) / 2);
     let mut mu = 0;
     for i in 0..nbas {
-        shls[0] = i as i32;
-        let di = CINTcgto_cart(i, bas) as usize;
         let mut nu = 0;
         for j in 0..=i {
+            pairs.push((i, j, mu, nu));
+            nu += CINTcgto_cart(j, bas) as usize;
+        }
+        mu += CINTcgto_cart(i, bas) as usize;
+    }
+
+    // Parallel over shell pairs like d1ef: scratch is private to a chunk, and
+    // every pair owns its block of the tensor, so a chunk returns the entries
+    // it computed and the result does not depend on scheduling.
+    let (atm0, bas0) = (&*atm, &*bas);
+    let worker = |chunk: &[(usize, usize, usize, usize)]| -> Vec<(usize, f64)> {
+        let (mut atm_l, mut bas_l) = (atm0.to_vec(), bas0.to_vec());
+        let (atm, bas) = (&mut atm_l[..], &mut bas_l[..]);
+        let (mut env1, mut env2, mut envc) = (env1.clone(), env2.clone(), envc.clone());
+        let mut shls = vec![0; 4];
+        // scratch arena sized for the largest pair of this chunk
+        let mut csize = 0;
+        for &(i, j, _, _) in chunk {
+            (shls[0], shls[1]) = (i as i32, j as i32);
+            let q = int1e_cache_size_query(op, &mut shls, atm, natm as i32, bas, nbas as i32, &mut envc);
+            csize = csize.max(q as usize);
+        }
+        let mut cache = vec![0.0; csize];
+        let mut dcache = vec![0.0; csize];
+        let mut denv = vec![0.0; nenv2];
+        // env1 shadow for the reverse; its contents are not used here
+        let mut denv1 = vec![0.0; env1.len()];
+        let mut out = Vec::new();
+        for &(i, j, mu, nu) in chunk {
+            shls[0] = i as i32;
             shls[1] = j as i32;
+            let di = CINTcgto_cart(i, bas) as usize;
             let dj = CINTcgto_cart(j, bas) as usize;
             // the part of the arena this pair uses; only its shadow is zeroed
             let used =
@@ -298,7 +335,7 @@ pub fn d1e_uncontracted_with(
                     let mut c = 0;
                     for nuj in nu..(nu + dj) {
                         for mui in mu..(mu + di) {
-                            dS[(nuj * nshells + mui) * nenv2 + l] = dbuf[c];
+                            out.push(((nuj * nshells + mui) * nenv2 + l, dbuf[c]));
                             c += 1;
                         }
                     }
@@ -326,7 +363,7 @@ pub fn d1e_uncontracted_with(
                             }
                         }
                         for &l in &ls {
-                            dS[(nuj * nshells + mui) * nenv2 + l] = denv[l];
+                            out.push(((nuj * nshells + mui) * nenv2 + l, denv[l]));
                         }
                         dbuf[c] = 0.0;
                         c += 1;
@@ -334,19 +371,22 @@ pub fn d1e_uncontracted_with(
                 }
                 denv.fill(0.0);
             }
-            nu += dj;
         }
-        mu += di;
-    }
-
-    for a in 0..nshells {
-        for b in 0..a {
-            let (src, dst) = ((b * nshells + a) * nenv2, (a * nshells + b) * nenv2);
-            dS.copy_within(src..src + nenv2, dst);
+        out
+    };
+    // The tensor is sparse (a row only has entries for the parameters of its
+    // two shells), so the other triangle is filled from the entries, not by
+    // copying rows. Within a diagonal shell block the upper element is kept.
+    for part in crate::utils::par_chunks(&pairs, worker) {
+        for (k, v) in part {
+            let (r, l) = (k / nenv2, k % nenv2);
+            let (nuj, mui) = (r / nshells, r % nshells);
+            if nuj <= mui {
+                dS[k] = v;
+                dS[(mui * nshells + nuj) * nenv2 + l] = v;
+            }
         }
     }
-
-    dS
 }
 
 fn dSf(

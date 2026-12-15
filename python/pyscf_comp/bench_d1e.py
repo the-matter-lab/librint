@@ -25,11 +25,12 @@ SYSTEMS = [
     ("def2-tzvp", "CH4"), ("def2-tzvp", "C3H8"),
 ]
 INTS = ("int1e_ovlp", "int1e_kin", "int1e_nuc")
+# BENCH_THREADS cores per run (default 1); the worker is pinned to that many
+NTHREADS = int(os.environ.get("BENCH_THREADS", "1"))
 
 
 def worker(engine, geo, basis):
-    core = sorted(os.sched_getaffinity(0))[0]
-    os.sched_setaffinity(0, {core})
+    os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:NTHREADS]))
     state = {"peak_kb": -1}
     _start_sampler(state)
     out = {}
@@ -63,7 +64,13 @@ def worker(engine, geo, basis):
             return r
         res = run()
         out["n"] = int(sum(g.exp.size + g.ctr_coeff.size for g in res))
-    out["median"] = _median(_time_n(run, 3))
+    # short runs are repeated for about a second in total (3 to 50 calls): the
+    # median of three millisecond-scale calls in a fresh process is too noisy
+    t0 = time.perf_counter()
+    run()
+    reps = max(3, min(50, int(1.0 / max(time.perf_counter() - t0, 1e-6))))
+    out["median"] = _median(_time_n(run, reps))
+    out["reps"] = reps
     out["peak_kb"] = max(state["peak_kb"], _vmhwm_kb())
     print("BENCH_JSON " + json.dumps(out), flush=True)
 
@@ -71,8 +78,10 @@ def worker(engine, geo, basis):
 def spawn(engine, geo, basis, timeout):
     env = dict(os.environ, PYTHONHASHSEED="0")
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-        env[var] = "1"
-    env["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+        env[var] = str(NTHREADS)
+    env["LIBRINT_NUM_THREADS"] = str(NTHREADS)
+    if NTHREADS == 1:
+        env["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
     t0 = time.perf_counter()
     try:
         p = subprocess.run([sys.executable, os.path.abspath(__file__), "--worker", engine, geo, basis],
