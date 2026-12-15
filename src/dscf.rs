@@ -441,8 +441,10 @@ fn d1ef(
     let mut envc: Vec<f64> = combine(env1, env2);
     let csize = int1e_cache_size_max(op, atm, natm as i32, bas, nbas as i32, &mut envc);
 
+    // the three operators are symmetric, so (j, i) is folded into the seed of
+    // (i, j)
     let pairs: Vec<(usize, usize)> = (0..nbas)
-        .flat_map(|i| (0..nbas).map(move |j| (i, j)))
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
         .collect();
 
     let offs_ref: &[usize] = &offs;
@@ -480,7 +482,11 @@ fn d1ef(
             let mut c: usize = 0;
             for nuj in nu..(nu + dj) {
                 for mui in mu..(mu + di) {
-                    dbuf[c] = W[nuj * nshells + mui];
+                    dbuf[c] = if i == j {
+                        W[nuj * nshells + mui]
+                    } else {
+                        W[nuj * nshells + mui] + W[mui * nshells + nuj]
+                    };
                     c += 1;
                 }
             }
@@ -615,6 +621,20 @@ pub fn dRf_all(
     env2: &mut [f64],
     P: &[f64],
 ) -> EnvGrad {
+    dRf_fock(atm, bas, env1, env2, P, false).0
+}
+
+/// `dRf_all`, and with `want_fock` also the 2e Fock part G(P), built from the
+/// integrals each reverse computes anyway. Without it the second value is
+/// empty.
+pub fn dRf_fock(
+    atm: &mut [i32],
+    bas: &mut [i32],
+    env1: &mut [f64],
+    env2: &mut [f64],
+    P: &[f64],
+    want_fock: bool,
+) -> (EnvGrad, Vec<f64>) {
     // 8-fold permutational symmetry: only canonical quartets (i>=j, k>=l,
     // (i,j)>=(k,l)) are differentiated; each element seed sums the energy-
     // expression weight over the quartet's permutation images, so by adjoint
@@ -663,7 +683,8 @@ pub fn dRf_all(
                        bas: &mut [i32],
                        env1: &mut [f64],
                        env2: &mut [f64]|
-          -> (Vec<f64>, Vec<f64>) {
+          -> ((Vec<f64>, Vec<f64>), Vec<f64>) {
+        let mut G = vec![0.0; if want_fock { nshells * nshells } else { 0 }];
         let w = |a: usize, b: usize, c: usize, d: usize| -> f64 {
             0.5 * (P[a * nshells + b] * P[c * nshells + d]
                 - 0.5 * P[a * nshells + c] * P[b * nshells + d])
@@ -787,16 +808,48 @@ pub fn dRf_all(
                     for t in 0..nenv2 {
                         dR[t] += denv[t];
                     }
+                    if want_fock {
+                        // G[a,b] += P[c,d] (ab|cd) - 0.5 P[b,d] (ac|bd), once per
+                        // distinct image of the quartet
+                        let mut c: usize = 0;
+                        for laml in lam..(lam + dl) {
+                            for sigk in sig..(sig + dk) {
+                                for nuj in nu..(nu + dj) {
+                                    for mui in mu..(mu + di) {
+                                        let v = buf[c];
+                                        c += 1;
+                                        let el = [
+                                            (mui, nuj, sigk, laml),
+                                            (nuj, mui, sigk, laml),
+                                            (mui, nuj, laml, sigk),
+                                            (nuj, mui, laml, sigk),
+                                            (sigk, laml, mui, nuj),
+                                            (laml, sigk, mui, nuj),
+                                            (sigk, laml, nuj, mui),
+                                            (laml, sigk, nuj, mui),
+                                        ];
+                                        for m in 0..8 {
+                                            if keep[m] {
+                                                let (a, b, cc, d) = el[m];
+                                                G[a * nshells + b] += P[cc * nshells + d] * v;
+                                                G[a * nshells + cc] -= 0.5 * P[b * nshells + d] * v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
         }
 
-        (dR, dR1)
+        ((dR, dR1), G)
     };
 
     let atm: &[_] = &*atm;
     let bas: &[_] = &*bas;
     let env1: &[_] = &*env1;
     let env2: &[_] = &*env2;
-    let partials: Vec<(Vec<f64>, Vec<f64>)> = crate::utils::par_chunks(&quartets, |c| {
+    let results: Vec<((Vec<f64>, Vec<f64>), Vec<f64>)> = crate::utils::par_chunks(&quartets, |c| {
         let mut atm_l = atm.to_vec();
         let mut bas_l = bas.to_vec();
         let mut env1_l = env1.to_vec();
@@ -804,7 +857,14 @@ pub fn dRf_all(
         worker(c, &mut atm_l, &mut bas_l, &mut env1_l, &mut env2_l)
     });
 
-    sum_partials(&partials, nenv2, env1.len())
+    let (partials, gs): (Vec<(Vec<f64>, Vec<f64>)>, Vec<Vec<f64>>) = results.into_iter().unzip();
+    let mut G = vec![0.0; if want_fock { nshells * nshells } else { 0 }];
+    for g in &gs {
+        for t in 0..G.len() {
+            G[t] += g[t];
+        }
+    }
+    (sum_partials(&partials, nenv2, env1.len()), G)
 }
 
 pub fn dRg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> Vec<f64> {
@@ -827,8 +887,23 @@ pub fn danalyticalg(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]
 /// dH + dR - 0.5 dS, plus the nuclear repulsion term in the `env1` part. With
 /// a converged density its coordinate entries are the RHF nuclear gradient.
 pub fn danalyticalg_all(atm: &mut [i32], bas: &mut [i32], env: &mut [f64], P: &[f64]) -> EnvGrad {
-    let mut g = gradenergy_all(atm, bas, env, P);
-    let dS = dSg_all(atm, bas, env, P);
+    let nshells = angl(bas, 0);
+    let (s1, s2) = split(bas);
+    let mut env1: Vec<f64> = env[0..s1].to_vec();
+    let mut env2: Vec<f64> = env[s1..s2].to_vec();
+
+    let mut g = dHcoreg_all(atm, bas, env, P);
+    let (dR, G) = dRf_fock(atm, bas, &mut env1, &mut env2, P, true);
+    add(&mut g, 1.0, &dR);
+    denuc(atm, &env[0..s1], &mut g.env1, 1.0);
+
+    // F = T + V + G for Q = PFP, with G taken from the 2e reverse above
+    let T = integral1e(atm, bas, env, 0, 1);
+    let V = integral1e(atm, bas, env, 0, 2);
+    let F: Vec<f64> = (0..G.len()).map(|t| T[t] + V[t] + G[t]).collect();
+    let pf = matmult(nshells, P, &F);
+    let Q = matmult(nshells, &pf, P);
+    let dS = dSf(atm, bas, &mut env1, &mut env2, &Q);
     add(&mut g, -0.5, &dS);
     g
 }
