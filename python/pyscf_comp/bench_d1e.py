@@ -64,7 +64,13 @@ def worker(engine, geo, basis):
             return r
         res = run()
         out["n"] = int(sum(g.exp.size + g.ctr_coeff.size for g in res))
-    out["median"] = _median(_time_n(run, 3))
+    # short runs are repeated for about a second in total (3 to 50 calls): the
+    # median of three millisecond-scale calls in a fresh process is too noisy
+    t0 = time.perf_counter()
+    run()
+    reps = max(3, min(50, int(1.0 / max(time.perf_counter() - t0, 1e-6))))
+    out["median"] = _median(_time_n(run, reps))
+    out["reps"] = reps
     out["peak_kb"] = max(state["peak_kb"], _vmhwm_kb())
     print("BENCH_JSON " + json.dumps(out), flush=True)
 
