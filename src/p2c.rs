@@ -234,7 +234,7 @@ pub unsafe extern "C" fn energy_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     energyfast(&mut atm, &mut bas, &mut env, &mut P)
 }
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn grad_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let denv: Vec<f64> = gradenergy(&mut atm, &mut bas, &mut env, &mut P);
 
@@ -315,7 +315,7 @@ pub unsafe extern "C" fn dS_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let dS = dSg(&mut atm, &mut bas, &mut env, &mut P);
 
@@ -342,7 +342,7 @@ pub unsafe extern "C" fn dHcore_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let dH = dHcoreg(&mut atm, &mut bas, &mut env, &mut P);
 
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn dR_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let dR = dRg(&mut atm, &mut bas, &mut env, &mut P);
 
@@ -396,7 +396,7 @@ pub unsafe extern "C" fn danalytical_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let dR = danalyticalg(&mut atm, &mut bas, &mut env, &mut P);
 
@@ -426,7 +426,7 @@ pub unsafe extern "C" fn danalytical_xyz_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let P: Vec<f64> = P_slice.to_vec();
+    let P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let g = danalyticalg_all(&mut atm, &mut bas, &mut env, &P);
 
@@ -454,7 +454,7 @@ pub unsafe extern "C" fn denergy_c(
     let (mut atm, mut bas, mut env) = unsafe { c2r_arr(atm_p, atm_l, bas_p, bas_l, env_p, env_l) };
 
     let P_slice: &mut [f64] = unsafe { std::slice::from_raw_parts_mut(P_p, P_l) };
-    let mut P: Vec<f64> = P_slice.to_vec();
+    let mut P: Vec<f64> = crate::sph::density_to_cart(&bas, P_slice);
 
     let dR = denergyfast(&mut atm, &mut bas, &mut env, &mut P);
 

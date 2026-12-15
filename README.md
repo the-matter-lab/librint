@@ -48,6 +48,10 @@ RUSTC_WRAPPER=../toolchain/rustc-wrapper.sh cargo +enzyme build --release
   integrals with respect to every basis parameter (`dscf.dSu`, `dTu`, `dVu`,
   shape `(nparams, nao, nao)`). Forward or reverse mode is picked per shell
   pair.
+- **Spherical and cartesian bases**: every function that takes a density
+  accepts it in either basis (`mol.cart = False` or `True`) and tells them
+  apart by its size. The derivative tensors (`dSu`, `dTu`, `dVu`) are
+  cartesian only.
 - **Memory-safe 2e kernel** for the reverse (`src/eri.rs`): cartesian,
   l <= 4, any contraction.
 - **Threaded gradient and Fock build** on rayon. `LIBRINT_NUM_THREADS` caps
